@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/crabxl"
 description = "Fast, low-memory Rust library for reading, writing and editing Excel XLSX files."
 readme = "../../README.md"
 keywords = ["xlsx", "excel", "spreadsheet"]

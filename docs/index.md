@@ -1,6 +1,6 @@
 ---
 title: CrabXL for Rust
-description: Install the crabxl crate, then create, edit and stream workbooks.
+description: Install the crabxl crate for Rust, then create, edit and stream Excel XLSX workbooks.
 ---
 
 ## Install
