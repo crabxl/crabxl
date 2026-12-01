@@ -33,7 +33,10 @@ values, formulas, styles and references:
 - Numbers keep their full precision. Text never turns into a formula.
 - Invalid input returns explicit errors with the sheet and cell.
 
-Before version 1.0, a minor version can change the API. The optional `calc`
+Before version 1.0, a minor version can change the Rust API. The Python
+[crabxl-openpyxl](https://pypi.org/project/crabxl-openpyxl/) package keeps the
+openpyxl 3.1.5 API in every release. See the
+[speed and memory results](https://crabxl.com/benchmarks/). The optional `calc`
 feature calculates formulas with the Formualizer engine and stores the
 results as cached values.
 
