@@ -46,7 +46,7 @@ Requires **Rust 1.88 or newer**.
 
 ```toml
 [dependencies]
-crabxl = "0.4.1"
+crabxl = "0.4.2"
 ```
 
 ## Usage
