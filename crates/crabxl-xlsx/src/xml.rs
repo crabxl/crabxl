@@ -636,19 +636,62 @@ fn plain_shared_text_token(
 
 /// A complete `<c>` with a `<v>` scalar, or a plain inline string.
 fn cell_token(bytes: &[u8], maximum: usize, cell_maximum: usize) -> Option<(&str, &str, usize)> {
+    worker_cell_token(bytes, maximum, cell_maximum, false)
+}
+
+/// `cell_token`, optionally with raw entity references left in inline text
+/// for a caller that resolves them (see `unescape_predefined`).
+pub(crate) fn worker_cell_token(
+    bytes: &[u8],
+    maximum: usize,
+    cell_maximum: usize,
+    entities: bool,
+) -> Option<(&str, &str, usize)> {
     // An inline header over <v> must not reach the inline decoder: the event path rejects it.
-    inline_text_token(bytes, maximum, cell_maximum).or_else(|| {
+    inline_text_token(bytes, maximum, cell_maximum, entities).or_else(|| {
         scalar_value_token(bytes, maximum, cell_maximum)
             .filter(|(header, _, _)| !header.contains("inlineStr"))
     })
 }
 
-/// `<c t="inlineStr"><is><t>text</t></is></c>` with no entity or carriage
-/// return in the text. Anything else keeps the event path.
+/// Resolve the five predefined XML entities, as the event reader does.
+/// None for any other reference, which keeps the event path and its errors.
+pub(crate) fn unescape_predefined(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let Some(first) = memchr::memchr(b'&', text.as_bytes()) else {
+        return Some(std::borrow::Cow::Borrowed(text));
+    };
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut at = first;
+    loop {
+        output.push_str(&rest[..at]);
+        let tail = &rest[at + 1..];
+        let end = memchr::memchr(b';', tail.as_bytes())?;
+        output.push(match &tail[..end] {
+            "lt" => '<',
+            "gt" => '>',
+            "amp" => '&',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => return None,
+        });
+        rest = &tail[end + 1..];
+        match memchr::memchr(b'&', rest.as_bytes()) {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    output.push_str(rest);
+    Some(std::borrow::Cow::Owned(output))
+}
+
+/// `<c t="inlineStr"><is><t>text</t></is></c>` with no carriage return in the
+/// text, and no entity unless `entities`. Anything else keeps the event path.
 fn inline_text_token(
     bytes: &[u8],
     maximum: usize,
     cell_maximum: usize,
+    entities: bool,
 ) -> Option<(&str, &str, usize)> {
     if maximum < 4 || !bytes.starts_with(b"<c ") {
         return None;
@@ -672,7 +715,9 @@ fn inline_text_token(
         || !bytes.get(start + length..)?.starts_with(b"</t></is></c>")
         || !header.is_ascii()
         || !header.windows(14).any(|part| part == b" t=\"inlineStr\"")
-        || value.iter().any(|byte| matches!(byte, b'&' | b'\r'))
+        || value
+            .iter()
+            .any(|byte| *byte == b'\r' || *byte == b'&' && !entities)
     {
         return None;
     }

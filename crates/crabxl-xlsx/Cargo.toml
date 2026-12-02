@@ -27,6 +27,9 @@ tempfile.workspace = true
 flate2 = { version = "1.1", default-features = false }
 crc32fast = "1.5"
 memchr = "2.8"
+# Shortest round-trip float digits; laid out as `{:?}` writes them (see encode::write_float).
+zmij = "1.0"
+itoa = "1.0"
 
 # The process CPU affinity mask, which the standard library ignores on Windows.
 [target.'cfg(windows)'.dependencies]

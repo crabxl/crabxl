@@ -196,7 +196,8 @@ impl fmt::Display for Number {
 /// Cell text. Cloning shares the text of large shared-string tables where
 /// the reader allows it.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Text(CellText);
+// Boxed as the engine boxes it, so reading moves the box instead of freeing it.
+pub struct Text(Box<CellText>);
 
 impl fmt::Debug for Text {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -217,12 +218,12 @@ impl fmt::Display for Text {
 }
 impl From<&str> for Text {
     fn from(text: &str) -> Self {
-        Self(CellText::new(text))
+        Self(Box::new(CellText::new(text)))
     }
 }
 impl From<String> for Text {
     fn from(text: String) -> Self {
-        Self(CellText::new(text))
+        Self(Box::new(CellText::new(text)))
     }
 }
 
@@ -541,9 +542,9 @@ value_from! {
     },
     f32 => |v| Value::Number(Number(NumberRepr::Float(f64::from(v)))),
     f64 => |v| Value::Number(Number(NumberRepr::Float(v))),
-    &str => |v| Value::Text(Text(CellText::new(v))),
-    String => |v| Value::Text(Text(CellText::new(v))),
-    &String => |v| Value::Text(Text(CellText::new(v.as_str()))),
+    &str => |v| Value::Text(Text(Box::new(CellText::new(v)))),
+    String => |v| Value::Text(Text(Box::new(CellText::new(v)))),
+    &String => |v| Value::Text(Text(Box::new(CellText::new(v.as_str())))),
     Text => |v| Value::Text(v),
     Number => |v| Value::Number(v),
     Temporal => |v| Value::Temporal(v),
@@ -676,7 +677,7 @@ pub(crate) fn from_core(value: CellValue) -> (Value, Option<Formula>) {
         CellValue::Number(v) => (Value::Number(Number(NumberRepr::Float(v))), None),
         CellValue::BigInteger(v) => (Value::Number(Number(NumberRepr::BigInteger(v))), None),
         CellValue::Decimal(v) => (Value::Number(Number(NumberRepr::Decimal(v))), None),
-        CellValue::Text(v) => (Value::Text(Text(*v)), None),
+        CellValue::Text(v) => (Value::Text(Text(v)), None),
         CellValue::Error(v) => (
             Value::Error(
                 ErrorValue::parse(v.as_str())
@@ -727,13 +728,14 @@ pub(crate) fn to_core(input: CellInput) -> Result<CellValue> {
                 core
             }
             Value::Text(text) => {
-                if text.as_str().chars().count() > 32_767 {
+                // At most 32,767 bytes cannot be more characters; skip the count.
+                if text.as_str().len() > 32_767 && text.as_str().chars().count() > 32_767 {
                     return Err(Error::new(
                         ErrorKind::LimitExceeded,
                         "A cell holds at most 32,767 characters",
                     ));
                 }
-                CellValue::Text(Box::new(text.0))
+                CellValue::Text(text.0)
             }
             Value::RichText(text) => CellValue::RichText(Box::new(text)),
             Value::Temporal(temporal) => CellValue::DateTime(Box::new(temporal.0)),

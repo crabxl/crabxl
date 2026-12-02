@@ -6,6 +6,33 @@ Before version 1.0, a minor version can change the public API.
 The Python package has its own
 [changelog](https://github.com/crabxl/crabxl-python/blob/main/CHANGELOG.md).
 
+## [Unreleased]
+
+### Added
+
+- `crabxl_xlsx::drop_on_worker` frees a value on a CrabXL worker thread.
+
+### Changed
+
+- Reading large worksheets is faster: 22% to 50% in our benchmarks, and up
+  to twice as fast on sheets with many shared strings.
+  - Worker threads resolve shared strings also when rich text is kept, which
+    the `crabxl` reader always does.
+  - Workers parse inline strings, so files that CrabXL writes are read on
+    several threads.
+  - Workers free the values of earlier rows, and the reading thread takes
+    whole rows from them.
+  - `Reader::open` and `Workbook::open` read files in 256 KiB blocks.
+- Writing is faster: 37% less time per appended row, and 64% less in
+  `WorkbookWriter::write_row`. Numbers are formatted with zmij and itoa. The
+  output is unchanged: a float is written with the same shortest digits as
+  before, and an exact number keeps its text.
+
+### Fixed
+
+- `Writer` no longer creates a new style for every unstyled date or time
+  cell. Such a cell could get the cached format of another style.
+
 ## [0.4.1]
 
 ### Added

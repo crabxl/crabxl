@@ -11,6 +11,12 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
     /// Returns false at EOF. On error, clears partial cells and terminates the
     /// stream; a caller may start another reader from the workbook afterwards.
     pub fn read_row_into(&mut self, row: &mut Row) -> Result<bool> {
+        if self.parallel.is_some() && !row.cells.is_empty() {
+            self.discard.push(std::mem::take(&mut row.cells));
+            if self.discard.len() >= 64 {
+                crate::pool::drop_on_worker(std::mem::take(&mut self.discard));
+            }
+        }
         row.cells.clear();
         self.row_payload_bytes = 0;
         if let Some(pending) = self.pending.take() {

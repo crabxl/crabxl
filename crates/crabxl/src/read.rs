@@ -81,7 +81,8 @@ impl Reader {
                 error,
             )
         })?;
-        Self::from_reader(std::io::BufReader::new(file), options)
+        // Large reads: 8 KiB reads of big parts cost more in system calls than parsing.
+        Self::from_reader(std::io::BufReader::with_capacity(256 * 1024, file), options)
     }
     /// Read from any seekable byte source.
     pub fn from_reader(source: impl Source + 'static, options: &OpenOptions) -> Result<Self> {
@@ -155,6 +156,7 @@ impl Reader {
             columns: options.columns,
             buffer: crabxl_core::Row::new(RowIndex::new(0)?),
             sheet: name,
+            discard: Vec::new(),
         })
     }
 }
@@ -166,6 +168,9 @@ pub struct Rows<'a> {
     columns: Option<Span>,
     buffer: crabxl_core::Row,
     sheet: String,
+    /// Earlier rows' text, freed in batches on a worker thread: freeing
+    /// what workers allocated is slow on the reading thread.
+    discard: Vec<Value>,
 }
 
 impl Rows<'_> {
@@ -180,7 +185,14 @@ impl Rows<'_> {
             return Ok(false);
         }
         row.index = self.buffer.index.get();
-        row.values.clear();
+        self.discard.extend(
+            row.values
+                .drain(..)
+                .filter(|value| matches!(value, Value::Text(_) | Value::RichText(_))),
+        );
+        if self.discard.len() >= 4096 {
+            crabxl_xlsx::drop_on_worker(std::mem::take(&mut self.discard));
+        }
         row.formulas.clear();
         let (first, width) = match self.columns {
             Some(span) => (span.start, span.count as usize),

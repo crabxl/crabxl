@@ -27,16 +27,16 @@ const MAX_BLOCK: usize = 64 << 20;
 /// Smaller parts are read on one thread.
 pub(crate) const MIN_PART_BYTES: u64 = 4 << 20;
 
-/// A cell whose value is final, or a shared-string ID that the reading
-/// thread resolves when the workers have no string table.
-pub(super) struct ParsedCell {
-    pub(super) address: CellAddress,
-    pub(super) style: StyleId,
-    pub(super) value: BufferedValue,
-}
 pub(crate) struct ParsedRow {
     pub(crate) index: RowIndex,
-    pub(super) cells: Vec<ParsedCell>,
+    /// Final cells, built on the worker so the reading thread can take the
+    /// whole vector instead of moving cell by cell.
+    pub(super) cells: Vec<crabxl_core::Cell>,
+    /// Positions in `cells` holding a shared-string ID that the reading
+    /// thread resolves (the workers had no string table); the cell holds Empty.
+    pub(super) unresolved: Vec<(usize, u64)>,
+    /// Heap bytes of the values in `cells`, as the reading thread charges them.
+    pub(super) payload: usize,
     /// The row tag without brackets, kept when the reader captures row
     /// formatting and the row has formatting attributes.
     pub(super) tag: Option<Box<str>>,
@@ -106,6 +106,8 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
         };
         bytes = &after[end + 1..];
         let mut cells = Vec::new();
+        let mut unresolved = Vec::new();
+        let mut payload = 0usize;
         let mut first_text = None;
         if !empty {
             let mut next_column = 0;
@@ -115,10 +117,11 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     bytes = rest;
                     break;
                 }
-                let (header, value, consumed) = crate::xml::scalar_value_token(
+                let (header, raw, consumed) = crate::xml::worker_cell_token(
                     bytes,
                     context.max_event_bytes,
                     context.max_cell_bytes,
+                    true,
                 )?;
                 bytes = &bytes[consumed..];
                 let header = CellHeader::buffered(header.as_bytes(), index, next_column)?;
@@ -131,7 +134,7 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     continue;
                 }
                 let kind = context.date_kind(header.style)?;
-                let value = value.trim_ascii();
+                let value = raw.trim_ascii();
                 let date = |value| {
                     date_value(
                         value,
@@ -153,14 +156,33 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                         match &strings {
                             Some(table) => {
                                 first_text.get_or_insert(address);
-                                BufferedValue::Direct(date(table.get(id)?)?)
+                                BufferedValue::Direct(date(
+                                    table.get(id, context.options.rich_text)?,
+                                )?)
                             }
                             None => BufferedValue::SharedText(id),
                         }
                     }
+                    // As the reading thread's buffered path; text XML forbids
+                    // keeps the event path and its error.
+                    ScalarKind::InlineText => {
+                        crate::encode::validate_xml_text(raw).ok()?;
+                        let text = crate::xml::unescape_predefined(raw)?;
+                        let text = crate::encode::decode_xstring(&text)
+                            .unwrap_or_else(|| text.into_owned());
+                        BufferedValue::Direct(date(crabxl_core::CellValue::text(text))?)
+                    }
                     _ => return None,
                 };
-                cells.push(ParsedCell {
+                let value = match value {
+                    BufferedValue::Direct(value) => value,
+                    BufferedValue::SharedText(id) => {
+                        unresolved.push((cells.len(), id));
+                        crabxl_core::CellValue::Empty
+                    }
+                };
+                payload = payload.saturating_add(value.heap_bytes());
+                cells.push(crabxl_core::Cell {
                     address,
                     style: header.style,
                     value,
@@ -170,6 +192,8 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
         rows.push(ParsedRow {
             index,
             cells,
+            unresolved,
+            payload,
             tag,
             first_text,
             bytes: start - bytes.len(),
@@ -519,7 +543,10 @@ mod tests {
         for xml in [
             r#"<row><c r="A1"><v>1</v></c></row>"#,
             r#"<row r="1"><c r="A1"><f>1+1</f><v>2</v></c></row>"#,
-            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><r><t>x</t></r></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>&#65;</t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>a&#13;</t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><v>1</v></c></row>"#,
             r#"<row r="1"><c r="A1" s="2"/></row>"#,
             r#"<row r="1"><!-- note --></row>"#,
             r#"<row r="1" xmlns="urn:other"></row>"#,

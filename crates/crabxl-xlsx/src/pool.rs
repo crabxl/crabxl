@@ -123,6 +123,16 @@ fn run(pool: &'static Pool) {
     }
 }
 
+/// Drop `value` on a worker thread when CrabXL may use workers, else here.
+///
+/// Freeing many values that workers allocated is slow on the thread that
+/// reads rows; handing a batch back keeps that work off it.
+pub fn drop_on_worker<T: Send + 'static>(value: T) {
+    if workers() > 0 {
+        spawn(move || drop(value));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

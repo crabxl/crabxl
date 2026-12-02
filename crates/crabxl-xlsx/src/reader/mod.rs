@@ -42,6 +42,9 @@ pub struct Rows<'a, R: Read + Seek> {
     value_buffer: String,
     decoded_cells: u64,
     projected_metadata_cells: u64,
+    /// Rows of worker-built cells waiting to be freed on a worker: freeing
+    /// another thread's allocations here costs more than parsing them.
+    discard: Vec<Vec<Cell>>,
     row_payload_bytes: usize,
     shared_strings: Option<&'a mut crate::strings::SharedStrings>,
     styles: Option<crate::style_reader::StyleRead<'a>>,
@@ -121,6 +124,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             value_buffer: String::with_capacity(64.min(limits.max_cell_bytes)),
             decoded_cells: 0,
             projected_metadata_cells: 0,
+            discard: Vec::new(),
             aggregate: None,
             shared_string_policy: None,
             part_size,

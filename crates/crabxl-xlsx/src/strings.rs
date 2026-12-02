@@ -82,7 +82,7 @@ pub struct SharedStringStats {
 }
 
 #[derive(Clone)]
-enum Entry {
+pub(crate) enum Entry {
     Text(Box<str>),
     SharedText(Arc<str>),
     Rich(Box<crabxl_core::RichText>),
@@ -218,7 +218,8 @@ struct CacheEntry {
     value: Entry,
 }
 pub(crate) struct SharedStrings {
-    memory: Vec<Entry>,
+    // Arc, as the plain tables below, so workers can read rich-text tables too.
+    memory: Arc<Vec<Entry>>,
     // Arc so that parallel row readers can share the finished table.
     plain_memory: Arc<Vec<Option<Box<str>>>>,
     shared_memory: Arc<Vec<Option<Arc<str>>>>,
@@ -262,7 +263,7 @@ impl SharedStrings {
         let allowance = allowance_details.retained_data_bytes;
         let mut table = Self {
             limits,
-            memory: Vec::new(),
+            memory: Arc::default(),
             plain_memory: Arc::default(),
             shared_memory: Arc::default(),
             share_values,
@@ -402,7 +403,7 @@ impl SharedStrings {
                 }
                 let mut disk = Disk::new(options)?;
                 if rich {
-                    for old in &self.memory {
+                    for old in self.memory.iter() {
                         disk.push(old.view(), options.max_temp_bytes)?;
                     }
                 } else if self.share_values {
@@ -422,14 +423,14 @@ impl SharedStrings {
                         )?;
                     }
                 }
-                self.memory = Vec::new();
+                self.memory = Arc::default();
                 self.plain_memory = Arc::default();
                 self.shared_memory = Arc::default();
                 self.disk = Some(disk);
                 self.stats.managed_bytes = 0;
             } else {
                 let result = if rich {
-                    self.memory.try_reserve_exact(wanted - len)
+                    Arc::make_mut(&mut self.memory).try_reserve_exact(wanted - len)
                 } else if self.share_values {
                     Arc::make_mut(&mut self.shared_memory).try_reserve_exact(wanted - len)
                 } else {
@@ -465,7 +466,7 @@ impl SharedStrings {
         if let Some(disk) = &mut self.disk {
             disk.push(entry.view(), options.max_temp_bytes)?;
         } else if self.stats.rich_text_preserved {
-            self.memory.push(entry);
+            Arc::make_mut(&mut self.memory).push(entry);
         } else if self.share_values {
             Arc::make_mut(&mut self.shared_memory).push(match entry {
                 Entry::SharedText(value) => Some(value),
@@ -652,7 +653,7 @@ impl SharedStrings {
         }
         let mut disk = Disk::new(options)?;
         if self.stats.rich_text_preserved {
-            for entry in &self.memory {
+            for entry in self.memory.iter() {
                 disk.push(entry.view(), options.max_temp_bytes)?;
             }
         } else if self.share_values {
@@ -678,7 +679,7 @@ impl SharedStrings {
         self.stats.disk_backed = true;
         self.stats.temp_bytes = disk.bytes;
         self.disk = Some(disk);
-        self.memory = Vec::new();
+        self.memory = Arc::default();
         self.plain_memory = Arc::default();
         self.shared_memory = Arc::default();
         self.cache = Vec::new();
@@ -740,11 +741,12 @@ impl SharedStrings {
     pub(crate) fn shares_values(&self) -> bool {
         self.share_values
     }
-    /// The in-memory table of plain text, for reading on other threads.
-    /// None when it is on disk or keeps rich text.
+    /// The in-memory table, for reading on other threads. None when it is on disk.
     pub(crate) fn table(&self) -> Option<StringTable> {
-        if self.disk.is_some() || self.stats.rich_text_preserved {
+        if self.disk.is_some() {
             None
+        } else if self.stats.rich_text_preserved {
+            Some(StringTable::Entries(Arc::clone(&self.memory)))
         } else if self.share_values {
             Some(StringTable::Shared(Arc::clone(&self.shared_memory)))
         } else {
@@ -758,13 +760,15 @@ impl SharedStrings {
 pub(crate) enum StringTable {
     Plain(Arc<Vec<Option<Box<str>>>>),
     Shared(Arc<Vec<Option<Arc<str>>>>),
+    Entries(Arc<Vec<Entry>>),
 }
 impl StringTable {
     /// The value of entry `id`, as `SharedStrings::get` returns it, or None
     /// when that would be an error.
-    pub(crate) fn get(&self, id: u64) -> Option<CellValue> {
+    pub(crate) fn get(&self, id: u64, preserve: bool) -> Option<CellValue> {
         let id = usize::try_from(id).ok()?;
         match self {
+            Self::Entries(table) => table.get(id)?.value(preserve).ok(),
             Self::Plain(table) => table.get(id)?.as_deref().map(CellValue::text),
             Self::Shared(table) => table.get(id)?.clone().map(CellValue::shared_text),
         }

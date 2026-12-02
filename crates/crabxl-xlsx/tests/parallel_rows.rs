@@ -228,6 +228,116 @@ fn shared_strings_and_dates_resolve_on_workers() {
     }
 }
 
+#[test]
+fn rich_shared_strings_resolve_on_workers_like_sequential_reading() {
+    let strings: String = std::iter::once(
+        "<si><r><rPr><b/></rPr><t>bold</t></r><r><t xml:space=\"preserve\"> plain</t></r></si>"
+            .to_owned(),
+    )
+    .chain((1..100).map(|i| format!("<si><t>text {i}</t></si>")))
+    .collect();
+    let extra = [(
+        "xl/sharedStrings.xml",
+        "sharedStrings",
+        format!("<sst xmlns=\"{MAIN}\" count=\"100\" uniqueCount=\"100\">{strings}</sst>"),
+    )];
+    let row = |n: u32| {
+        format!(
+            "<row r=\"{n}\"><c r=\"A{n}\" t=\"s\"><v>{}</v></c><c r=\"B{n}\"><v>{n}</v></c></row>",
+            n % 100
+        )
+    };
+    let large = sheet(|n| Some(row(n)));
+    let small: String = (1..=200).map(row).collect();
+    for rich_text in [true, false] {
+        let options = ReadOptions {
+            rich_text,
+            ..ReadOptions::default()
+        };
+        let parallel = read(&mut book_with(&large, &extra), options.clone()).unwrap();
+        let sequential = read(&mut book_with(&small, &extra), options).unwrap();
+        assert_eq!(parallel.len(), ROWS as usize);
+        assert_eq!(parallel[..200], sequential[..], "rich_text {rich_text}");
+        let first = &parallel[99].cells[0].value;
+        assert_eq!(
+            matches!(first, CellValue::RichText(_)),
+            rich_text,
+            "{first:?}"
+        );
+        for row in &parallel {
+            let n = row.index.get() + 1;
+            if n % 100 != 0 {
+                assert_eq!(
+                    row.cells[0].value,
+                    CellValue::text(format!("text {}", n % 100))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_strings_on_workers_read_like_the_event_reader() {
+    let texts = [
+        "plain",
+        "  spaced  ",
+        "a &lt;b&gt; &amp; &quot;c&quot; &apos;d&apos;",
+        "_x0041_ and _x005F_x0041_",
+        "\u{e9}t\u{e9} \u{1F980}",
+        "",
+        "line\nbreak\ttab",
+    ];
+    let cell = |n: u32| {
+        let text = texts[n as usize % texts.len()];
+        let open = if n.is_multiple_of(2) {
+            "<t xml:space=\"preserve\">"
+        } else {
+            "<t>"
+        };
+        format!(
+            "<row r=\"{n}\"><c r=\"A{n}\" t=\"inlineStr\"><is>{open}{text}</t></is></c><c r=\"B{n}\"><v>{n}</v></c></row>"
+        )
+    };
+    // Every text kind on workers, then a character reference in the last row,
+    // which workers give back to the event reader.
+    let last = format!(
+        "<row r=\"{ROWS}\"><c r=\"A{ROWS}\" t=\"inlineStr\"><is><t>&#65;&#13;</t></is></c></row>"
+    );
+    let large = sheet(|n| {
+        if n == ROWS {
+            Some(last.clone())
+        } else {
+            (n <= 40 || n % 997 == 0).then(|| cell(n))
+        }
+    });
+    let small: String = (1..=40).map(cell).collect();
+    let parallel = read(&mut book(&large), ReadOptions::default()).unwrap();
+    let sequential = read(&mut book(&small), ReadOptions::default()).unwrap();
+    assert_eq!(parallel.len(), ROWS as usize);
+    assert_eq!(parallel[..40], sequential[..]);
+    let (end, middle) = parallel[40..].split_last().unwrap();
+    assert_eq!(end.cells[0].value, CellValue::text("A\r"));
+    for row in middle {
+        let n = row.index.get() + 1;
+        if n % 997 == 0 {
+            assert_eq!(row.cells[1].value, CellValue::Integer(i64::from(n)));
+        } else {
+            assert_plain(row);
+        }
+    }
+    let entity_free: String = (1..=ROWS)
+        .map(|n| {
+            format!("<row r=\"{n}\"><c r=\"A{n}\" t=\"inlineStr\"><is><t>a &amp; b {n}</t></is></c></row>")
+        })
+        .collect();
+    let rows = read(&mut book(&entity_free), ReadOptions::default()).unwrap();
+    assert_eq!(rows.len(), ROWS as usize);
+    for row in &rows {
+        let n = row.index.get() + 1;
+        assert_eq!(row.cells[0].value, CellValue::text(format!("a & b {n}")));
+    }
+}
+
 /// Edit cells at the start, middle and end and past the last row, save, and
 /// read the result back.
 fn edited(sheet_data: &str) -> Vec<crabxl_core::Row> {

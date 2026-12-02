@@ -204,7 +204,9 @@ impl WorkbookWriter {
         if active.last_row.is_some_and(|previous| index <= previous) {
             return Err(state("Sequential writer cannot revisit a flushed row"));
         }
-        let part = format!("xl/worksheets/sheet{}.xml", self.sheets.len() + 1);
+        // Named only on error: formatting it per row cost an allocation per row.
+        let sheet_number = self.sheets.len() + 1;
+        let part = move || format!("xl/worksheets/sheet{sheet_number}.xml");
         let style_allowance = self
             .options
             .max_metadata_bytes
@@ -243,7 +245,7 @@ impl WorkbookWriter {
                 invalidate_caches: false,
             },
         )
-        .map_err(|error| error.with_part(&part))?;
+        .map_err(|error| error.with_part(part()))?;
         self.flush_column_dimensions()?;
         let length = self.row_buffer.data.len() as u64;
         self.check_temp(
@@ -259,7 +261,7 @@ impl WorkbookWriter {
                     sheet.footer.as_ref().map_or(FOOTER.len(), Vec::len)
                 }) as u64,
         )
-        .map_err(|error| error.with_part(&part))?;
+        .map_err(|error| error.with_part(part()))?;
         let active = self
             .active
             .as_mut()
@@ -277,11 +279,11 @@ impl WorkbookWriter {
             .saturating_add(active.footer.as_ref().map_or(FOOTER.len(), Vec::len) as u64)
             > self.options.max_sheet_bytes
         {
-            return Err(limit("Writer sheet byte limit exceeded").with_part(part));
+            return Err(limit("Writer sheet byte limit exceeded").with_part(part()));
         }
         if let Err(error) = active.output.write_all(&self.row_buffer.data) {
             self.poisoned = true;
-            return Err(io_error("Cannot spool worksheet row", error).with_part(part));
+            return Err(io_error("Cannot spool worksheet row", error).with_part(part()));
         }
         active.bytes += length;
         active.last_row = Some(index);

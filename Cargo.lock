@@ -420,12 +420,14 @@ dependencies = [
  "crc32fast",
  "fast-float2",
  "flate2",
+ "itoa",
  "memchr",
  "percent-encoding",
  "quick-xml",
  "sysinfo",
  "tempfile",
  "zip",
+ "zmij",
 ]
 
 [[package]]

@@ -77,7 +77,13 @@ pub struct Writer {
     target: Option<PathBuf>,
     sheets: Vec<(usize, SheetState)>,
     styles: HashMap<usize, (Style, StyleId)>,
-    temporal: HashMap<(usize, &'static str), Style>,
+    /// Keyed by the base style's address; the value keeps that base alive so
+    /// the address cannot be reused by another style.
+    temporal: HashMap<(usize, &'static str), (Style, Style)>,
+    /// The base of unstyled date cells: one instance, so one cache entry.
+    plain: Style,
+    /// Reused for every appended row, so a row costs no cell-vector allocation.
+    row: Vec<Cell>,
 }
 
 impl Writer {
@@ -100,6 +106,8 @@ impl Writer {
             sheets: Vec::new(),
             styles: HashMap::new(),
             temporal: HashMap::new(),
+            plain: Style::new(),
+            row: Vec::new(),
         })
     }
     /// Start a new worksheet after the last one. Earlier worksheets stay
@@ -161,7 +169,8 @@ impl Writer {
         let key = (base.identity(), format);
         self.temporal
             .entry(key)
-            .or_insert_with(|| base.clone().with_number_format(format))
+            .or_insert_with(|| (base.clone(), base.clone().with_number_format(format)))
+            .1
             .clone()
     }
     fn state(&mut self, id: usize) -> &mut SheetState {
@@ -260,14 +269,15 @@ impl WorksheetWriter<'_> {
     }
     fn write(&mut self, row: impl IntoRow, style: Option<(StyleId, &Style)>) -> Result<u32> {
         let index = self.writer.state(self.id).next_row;
-        let mut cells = Vec::new();
+        let mut cells = std::mem::take(&mut self.writer.row);
+        cells.clear();
         for (column, input) in row.into_cells().into_iter().enumerate() {
             let address = CellRef::new(index, column as u32)?.0;
             let style = match (&input, style) {
                 (CellInput::Value(Value::Temporal(temporal)), style) => {
                     let base = match style {
                         Some((_, base)) => base.clone(),
-                        None => Style::new(),
+                        None => self.writer.plain.clone(),
                     };
                     if base.number_format() == "General" {
                         let dated = self.writer.temporal_style(&base, temporal.default_format());
@@ -286,10 +296,13 @@ impl WorksheetWriter<'_> {
             });
         }
         self.writer.inner.activate_sheet(self.id)?;
-        self.writer.inner.write_row(&crabxl_core::Row {
+        let row = crabxl_core::Row {
             index: RowIndex::new(index)?,
             cells,
-        })?;
+        };
+        let written = self.writer.inner.write_row(&row);
+        self.writer.row = row.cells;
+        written?;
         let state = self.writer.state(self.id);
         state.next_row = index + 1;
         state.rows_written = true;
@@ -416,5 +429,27 @@ impl std::fmt::Debug for WorksheetWriter<'_> {
         f.debug_struct("WorksheetWriter")
             .field("id", &self.id)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::Temporal;
+
+    #[test]
+    fn unstyled_dates_share_one_cached_style() {
+        let mut writer = Writer::new(&WriteOptions::new()).unwrap();
+        let mut sheet = writer.add_worksheet("S").unwrap();
+        for day in 1..=28 {
+            sheet
+                .append_row((Temporal::date(2026, 2, day).unwrap(), day))
+                .unwrap();
+        }
+        sheet.finish().unwrap();
+        // One date style, not one per row.
+        assert_eq!(writer.temporal.len(), 1);
+        assert_eq!(writer.styles.len(), 1);
     }
 }

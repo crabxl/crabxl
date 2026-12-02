@@ -200,7 +200,8 @@ impl Write for RowBuffer {
 }
 
 pub(crate) fn validate_text(value: &str, maximum: usize) -> Result<()> {
-    if value.len() > maximum || value.chars().count() > 32767 {
+    // A string of at most 32767 bytes cannot hold more characters; skip the count.
+    if value.len() > maximum || value.len() > 32767 && value.chars().count() > 32767 {
         return Err(Error::new(
             ErrorKind::LimitExceeded,
             "Text exceeds the configured or worksheet character limit",
@@ -213,8 +214,13 @@ pub(crate) fn validate_text(value: &str, maximum: usize) -> Result<()> {
 }
 
 pub(crate) fn validate_xml_text(value: &str) -> Result<()> {
-    if value.chars().any(|ch| {
-        (ch < ' ' && !matches!(ch, '\t' | '\n' | '\r')) || matches!(ch, '\u{fffe}' | '\u{ffff}')
+    // Byte scan: controls are single ASCII bytes; U+FFFE/U+FFFF encode as EF BF BE/BF.
+    let bytes = value.as_bytes();
+    if bytes.iter().enumerate().any(|(offset, &byte)| {
+        (byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r'))
+            || byte == 0xEF
+                && bytes.get(offset + 1) == Some(&0xBF)
+                && matches!(bytes.get(offset + 2), Some(0xBE | 0xBF))
     }) {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -306,6 +312,129 @@ impl<'a> From<&'a crabxl_core::Cell> for CellView<'a> {
         }
     }
 }
+/// A value with no metadata, storage type, formula or date: the general
+/// path's checks reduce to `validate` and its bytes to `write`.
+#[derive(Clone, Copy)]
+enum Plain<'a> {
+    Empty,
+    Number(f64),
+    Integer(i64),
+    Boolean(bool),
+    Text(&'a str),
+}
+impl<'a> Plain<'a> {
+    #[inline]
+    fn of(value: &'a CellValue) -> Option<Self> {
+        Some(match value {
+            CellValue::Empty => Self::Empty,
+            CellValue::Number(value) => Self::Number(*value),
+            CellValue::Integer(value) => Self::Integer(*value),
+            CellValue::Boolean(value) => Self::Boolean(*value),
+            CellValue::Text(value) => Self::Text(value.as_str()),
+            _ => return None,
+        })
+    }
+    /// The checks `validate_non_finite` and `validate_value` make for this value.
+    #[inline]
+    fn validate(self, policy: crate::NonFiniteWritePolicy, maximum: usize) -> Result<()> {
+        match self {
+            Self::Number(number)
+                if !number.is_finite() && policy == crate::NonFiniteWritePolicy::Reject =>
+            {
+                Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "Cannot write a non-finite number under Reject policy",
+                ))
+            }
+            Self::Text(text) => validate_text(text, maximum),
+            _ => Ok(()),
+        }
+    }
+    /// The general path's bytes for this cell, appended without per-write limit
+    /// checks; the row limit is checked once the cell is complete.
+    #[inline]
+    fn write(
+        self,
+        buffer: &mut RowBuffer,
+        address: crabxl_core::CellAddress,
+        row: &[u8],
+        style: u32,
+    ) -> io::Result<()> {
+        let room = match self {
+            // Escaping grows a byte to at most 7 (`_` becomes `_x005F_`).
+            Self::Text(text) => text.len().saturating_mul(7),
+            _ => 32,
+        }
+        .saturating_add(96);
+        let data = &mut buffer.data;
+        if room > buffer.maximum.saturating_sub(data.len()) {
+            // Fall back to the bounded writer so the limit fails exactly as before.
+            let mut exact = RowBuffer {
+                data: std::mem::take(data),
+                maximum: buffer.maximum,
+            };
+            let result = self.write_unbounded(&mut exact, address, row, style);
+            buffer.data = exact.data;
+            return result;
+        }
+        if data.capacity() - data.len() < room {
+            // RowBuffer's growth policy: capacity never exceeds the row maximum.
+            let wanted = (data.capacity().saturating_mul(2))
+                .max(256)
+                .max(data.len() + room)
+                .min(buffer.maximum);
+            data.try_reserve_exact(wanted - data.len())
+                .map_err(io::Error::other)?;
+        }
+        self.write_unbounded(data, address, row, style)
+    }
+    #[inline]
+    fn write_unbounded(
+        self,
+        output: &mut impl Write,
+        address: crabxl_core::CellAddress,
+        row: &[u8],
+        style: u32,
+    ) -> io::Result<()> {
+        // `row` is this row's number, formatted once per row by the caller.
+        let (letters, start) = column_letters(address.column.get());
+        output.write_all(b"<c r=\"")?;
+        output.write_all(&letters[start..])?;
+        output.write_all(row)?;
+        output.write_all(b"\"")?;
+        if style != 0 {
+            output.write_all(b" s=\"")?;
+            write_integer(output, i64::from(style))?;
+            output.write_all(b"\"")?;
+        }
+        match self {
+            Self::Empty => output.write_all(b"></c>"),
+            Self::Text(text) => {
+                output.write_all(b" t=\"inlineStr\"><is><t xml:space=\"preserve\">")?;
+                write_xstring(output, text)?;
+                output.write_all(b"</t></is></c>")
+            }
+            Self::Boolean(value) => output.write_all(if value {
+                b" t=\"b\"><v>1</v></c>"
+            } else {
+                b" t=\"b\"><v>0</v></c>"
+            }),
+            Self::Integer(value) => {
+                output.write_all(b"><v>")?;
+                write_integer(output, value)?;
+                output.write_all(b"</v></c>")
+            }
+            Self::Number(value) => {
+                output.write_all(b"><v>")?;
+                if value.is_finite() {
+                    write_float(output, value)?;
+                }
+                output.write_all(b"</v></c>")
+            }
+        }
+    }
+}
+
 pub(crate) fn encode_cells_with_dimension<'a>(
     buffer: &mut RowBuffer,
     row: (crabxl_core::RowIndex, Option<&crabxl_core::RowDimension>),
@@ -383,6 +512,12 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             )
             .with_cell(cell.address));
         }
+        if let Some(plain) = Plain::of(cell.value) {
+            plain
+                .validate(non_finite, maximum_cell)
+                .map_err(|error| error.with_cell(cell.address))?;
+            continue;
+        }
         let iso_date = styles.iso_dates_for(cell, iso_dates)
             && date_value(cell.value)
                 .is_some_and(|date| date.kind() != crabxl_core::DateKind::Duration);
@@ -435,12 +570,20 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
         }
     }
     let result = (|| -> io::Result<()> {
-        write!(buffer, "<row r=\"{}\"", index.get() + 1)?;
+        buffer.write_all(b"<row r=\"")?;
+        write_integer(buffer, i64::from(index.get()) + 1)?;
+        buffer.write_all(b"\"")?;
         if let Some(dimension) = dimension {
             crate::dimension_codec::write_row_attributes(buffer, dimension)?;
         }
         buffer.write_all(b">")?;
+        let mut row_number = itoa::Buffer::new();
+        let row_digits = row_number.format(index.get() + 1).as_bytes();
         for cell in cells {
+            if let Some(plain) = Plain::of(cell.value) {
+                plain.write(buffer, cell.address, row_digits, cell.style.get())?;
+                continue;
+            }
             let iso_dates = styles.iso_dates_for(cell, iso_dates);
             let style = styles
                 .resolved_style(cell, date_styles)
@@ -449,7 +592,9 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             write_address(buffer, cell.address)?;
             buffer.write_all(b"\"")?;
             if style != 0 {
-                write!(buffer, " s=\"{style}\"")?;
+                buffer.write_all(b" s=\"")?;
+                write_integer(buffer, i64::from(style))?;
+                buffer.write_all(b"\"")?;
             }
             if let Some(annotations) = cell.value.annotations() {
                 for (name, value) in [
@@ -511,7 +656,7 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
                         }
                         CellValue::Decimal(value) => buffer.write_all(value.as_str().as_bytes())?,
                         CellValue::Number(value) if value.is_finite() => {
-                            write!(buffer, "{value:?}")?
+                            write_float(buffer, *value)?
                         }
                         CellValue::Number(_) => {}
                         CellValue::Boolean(value) => write!(buffer, "{}", u8::from(*value))?,
@@ -530,7 +675,7 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
                                 } else if serial.fract() == 0.0 {
                                     write!(buffer, "{serial:.0}")?;
                                 } else {
-                                    write!(buffer, "{serial:?}")?;
+                                    write_float(buffer, serial)?;
                                 }
                             }
                         }
@@ -685,32 +830,24 @@ pub(crate) fn write_attribute(output: &mut impl Write, name: &str, value: &str) 
 }
 // The cell loop's hot writes: fmt machinery costs more than the digits.
 fn write_integer(output: &mut impl Write, value: i64) -> io::Result<()> {
-    let mut bytes = [0u8; 20];
-    let mut start = bytes.len();
-    let mut rest = value.unsigned_abs();
-    loop {
-        start -= 1;
-        bytes[start] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    if value < 0 {
-        output.write_all(b"-")?;
-    }
-    output.write_all(&bytes[start..])
+    output.write_all(itoa::Buffer::new().format(value).as_bytes())
 }
-fn write_address(output: &mut impl Write, address: crabxl_core::CellAddress) -> io::Result<()> {
-    let mut bytes = [0u8; 16];
+/// The letters of a zero-based column, right-aligned: `&letters[start..]`.
+#[inline]
+fn column_letters(column: u32) -> ([u8; 3], usize) {
+    let mut letters = [0u8; 3];
     let mut start = 3;
-    let mut column = address.column.get() + 1;
+    let mut column = column + 1;
     while column > 0 {
         start -= 1;
-        bytes[start] = b'A' + ((column - 1) % 26) as u8;
+        letters[start] = b'A' + ((column - 1) % 26) as u8;
         column = (column - 1) / 26;
     }
-    output.write_all(&bytes[start..3])?;
+    (letters, start)
+}
+fn write_address(output: &mut impl Write, address: crabxl_core::CellAddress) -> io::Result<()> {
+    let (letters, start) = column_letters(address.column.get());
+    output.write_all(&letters[start..])?;
     write_integer(output, i64::from(address.row.get()) + 1)
 }
 pub(crate) fn write_text(output: &mut impl Write, text: &str) -> io::Result<()> {
@@ -729,16 +866,193 @@ fn xstring_unit(bytes: &[u8]) -> Option<u16> {
 /// Write cell text (ST_Xstring). Excel decodes `_xHHHH_`, so a literal one is
 /// written with its underscore escaped as `_x005F_`.
 pub(crate) fn write_xstring(output: &mut impl Write, text: &str) -> io::Result<()> {
+    // One pass for XML escaping and the `_xHHHH_` guard (same output as write_text per segment).
     let bytes = text.as_bytes();
     let mut start = 0;
-    for offset in 0..bytes.len() {
-        if xstring_unit(&bytes[offset..]).is_some() {
-            write_text(output, &text[start..offset])?;
-            output.write_all(b"_x005F")?;
-            start = offset;
+    for (offset, &byte) in bytes.iter().enumerate() {
+        let replacement = match byte {
+            b'&' => b"&amp;".as_slice(),
+            b'<' => b"&lt;".as_slice(),
+            b'>' => b"&gt;".as_slice(),
+            b'\r' => b"&#13;".as_slice(),
+            b'_' if xstring_unit(&bytes[offset..]).is_some() => b"_x005F_".as_slice(),
+            _ => continue,
+        };
+        output.write_all(&bytes[start..offset])?;
+        output.write_all(replacement)?;
+        start = offset + 1;
+    }
+    output.write_all(&bytes[start..])
+}
+
+/// Write a finite float with the exact `{:?}` spelling: zmij's shortest digits,
+/// laid out as `{:?}` does (fixed from 1e-4 to below 1e16, else `d.ddde-N`).
+pub(crate) fn write_float(output: &mut impl Write, value: f64) -> io::Result<()> {
+    let mut formatter = zmij::Buffer::new();
+    let text = formatter.format_finite(value).as_bytes();
+    // Fast path: zmij's fixed notation is already `{:?}`'s spelling, unless
+    // the value is in the 1e-5 band (fixed for zmij only) or an exact tie.
+    let unsigned = text.strip_prefix(b"-").unwrap_or(text);
+    if !text.contains(&b'e')
+        && !unsigned.starts_with(b"0.0000")
+        && (text.len() <= 16 || !could_tie(value))
+    {
+        return output.write_all(text);
+    }
+    let (negative, text) = match text.strip_prefix(b"-") {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    // Significant digits, and the decimal exponent of the first one.
+    let mut digits = [0u8; 24];
+    let (mut count, mut before_point, mut point, mut exponent) = (0usize, 0i32, false, 0i32);
+    let mut leading = 0i32;
+    for (index, &byte) in text.iter().enumerate() {
+        match byte {
+            b'0'..=b'9' => {
+                if count == 0 && byte == b'0' {
+                    leading += 1;
+                } else if count < digits.len() {
+                    digits[count] = byte;
+                    count += 1;
+                }
+                before_point += i32::from(!point);
+            }
+            b'.' => point = true,
+            b'e' | b'E' => {
+                exponent = std::str::from_utf8(&text[index + 1..])
+                    .ok()
+                    .and_then(|exponent| exponent.trim_start_matches('+').parse().ok())
+                    .unwrap_or(0);
+                break;
+            }
+            _ => {}
         }
     }
-    write_text(output, &text[start..])
+    while count > 0 && digits[count - 1] == b'0' {
+        count -= 1;
+    }
+    let mut spelled = [0u8; 40];
+    let mut at = 0;
+    let mut push = |bytes: &[u8]| {
+        spelled[at..at + bytes.len()].copy_from_slice(bytes);
+        at += bytes.len();
+    };
+    if negative {
+        push(b"-");
+    }
+    if count == 0 {
+        push(b"0.0");
+        return output.write_all(&spelled[..at]);
+    }
+    let first = exponent + before_point - 1 - leading;
+    round_tie_up(&mut digits[..count], first, value);
+    let digits = &digits[..count];
+    if (-4..16).contains(&first) {
+        if first >= 0 {
+            let whole = first as usize + 1;
+            if count <= whole {
+                push(digits);
+                for _ in count..whole {
+                    push(b"0");
+                }
+                push(b".0");
+            } else {
+                push(&digits[..whole]);
+                push(b".");
+                push(&digits[whole..]);
+            }
+        } else {
+            push(b"0.");
+            for _ in 0..(-first - 1) {
+                push(b"0");
+            }
+            push(digits);
+        }
+    } else {
+        push(&digits[..1]);
+        if count > 1 {
+            push(b".");
+            push(&digits[1..]);
+        }
+        push(if first < 0 { b"e-" } else { b"e" });
+        // |first| <= 324: at most three digits.
+        let magnitude = first.unsigned_abs();
+        if magnitude >= 100 {
+            push(&[b'0' + (magnitude / 100) as u8]);
+        }
+        if magnitude >= 10 {
+            push(&[b'0' + (magnitude / 10 % 10) as u8]);
+        }
+        push(&[b'0' + (magnitude % 10) as u8]);
+    }
+    output.write_all(&spelled[..at])
+}
+
+/// zmij breaks an exact tie between two shortest spellings to the even digit;
+/// `{:?}` rounds it up. Bump the last digit when `value` lies exactly halfway.
+/// Ties need at least 16 significant digits: with fewer, two candidates one
+/// unit apart cannot both fall inside one f64 rounding interval.
+fn round_tie_up(digits: &mut [u8], first: i32, value: f64) {
+    let count = digits.len();
+    if count < 16 || digits[count - 1] % 2 == 1 {
+        return;
+    }
+    let significand = digits
+        .iter()
+        .fold(0u64, |total, digit| total * 10 + u64::from(digit - b'0'));
+    // The halfway point: one more digit, 5, below the last one.
+    let power = first - count as i32;
+    if exactly(value, significand * 10 + 5, power) {
+        digits[count - 1] += 1;
+    }
+}
+
+/// A tie is `odd * 10^power` exactly, with `5^-power` fitting u64 when the
+/// power is negative: at most 27 fractional binary digits.
+fn could_tie(value: f64) -> bool {
+    let bits = value.to_bits() & !(1 << 63);
+    let biased = (bits >> 52) as i32;
+    if biased == 0 {
+        return false;
+    }
+    let mantissa = (bits & ((1 << 52) - 1)) | 1 << 52;
+    let fractional = 1075 - biased - mantissa.trailing_zeros() as i32;
+    fractional <= 27
+}
+
+/// Whether `|value| == odd * 10^power` exactly, for an odd `odd`.
+fn exactly(value: f64, odd: u64, power: i32) -> bool {
+    let bits = value.abs().to_bits();
+    let biased = (bits >> 52) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    let (mantissa, binary) = if biased == 0 {
+        (fraction, -1074)
+    } else {
+        (fraction | 1 << 52, biased - 1075)
+    };
+    // mantissa * 2^binary == target * 2^power, with target = odd * 5^power odd.
+    let target = if power >= 0 {
+        match 5u64
+            .checked_pow(power as u32)
+            .and_then(|five| odd.checked_mul(five))
+        {
+            Some(target) => target,
+            None => return false,
+        }
+    } else {
+        match 5u64.checked_pow(power.unsigned_abs()) {
+            Some(five) if odd.is_multiple_of(five) => odd / five,
+            _ => return false,
+        }
+    };
+    // An odd target equals mantissa * 2^shift only when shift <= 0.
+    let shift = binary - power;
+    if shift > 0 {
+        return false;
+    }
+    let shift = shift.unsigned_abs();
+    shift < 64 && mantissa.trailing_zeros() >= shift && mantissa >> shift == target
 }
 
 /// Decode the `_xHHHH_` escapes of cell text (ST_Xstring), as Excel does.
@@ -830,6 +1144,77 @@ mod fast_digit_tests {
             let mut output = Vec::new();
             super::write_address(&mut output, address)?;
             assert_eq!(output, address.to_string().into_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn floats_match_debug_spelling() -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut values = vec![
+            0.0,
+            -0.0,
+            1.0,
+            0.1,
+            1e-4,
+            1e-5,
+            1.5e-5,
+            -2.5e-5,
+            9.99e-5,
+            1e-7,
+            1e15,
+            1e16,
+            1.5e16,
+            -1e300,
+            5e-324,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            123456.789,
+            1e21,
+            1e100,
+        ];
+        for _ in 0..1_000_000 {
+            // xorshift over raw bit patterns covers every exponent; integers cover the common case.
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            values.push(f64::from_bits(state));
+            values.push((state % 2_000_000) as f64 / 64.0);
+        }
+        let mut ties = 0;
+        for value in values.into_iter().filter(|value| value.is_finite()) {
+            let mut output = Vec::new();
+            super::write_float(&mut output, value)?;
+            let output = String::from_utf8(output)?;
+            let debug = format!("{value:?}");
+            assert_eq!(output.parse::<f64>()?.to_bits(), value.to_bits(), "{debug}");
+            assert_eq!(output, debug);
+            // Count the halfway cases, where zmij alone would spell the even digit.
+            ties += usize::from(
+                zmij::Buffer::new().format_finite(value).len() == debug.len()
+                    && !zmij::Buffer::new()
+                        .format_finite(value)
+                        .ends_with(&debug[debug.len() - 1..])
+                    && !debug.contains('e'),
+            );
+        }
+        assert!(ties > 0, "the samples must include exact ties");
+        Ok(())
+    }
+
+    #[test]
+    fn xstring_escapes_markup_and_literal_escapes() -> Result<(), Box<dyn std::error::Error>> {
+        for (input, expected) in [
+            ("plain", "plain"),
+            ("a&b<c>d\re", "a&amp;b&lt;c&gt;d&#13;e"),
+            ("_x0041_", "_x005F_x0041_"),
+            ("x_x00zz_ _x004", "x_x00zz_ _x004"),
+            ("é_x00E9_&", "é_x005F_x00E9_&amp;"),
+            ("tab\tnl\n\"'", "tab\tnl\n\"'"),
+        ] {
+            let mut output = Vec::new();
+            super::write_xstring(&mut output, input)?;
+            assert_eq!(String::from_utf8(output)?, expected);
         }
         Ok(())
     }

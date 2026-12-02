@@ -189,7 +189,8 @@ impl Workbook {
                 error,
             )
         })?;
-        Self::from_reader(std::io::BufReader::new(file), options)
+        // Large reads: 8 KiB reads of big parts cost more in system calls than parsing.
+        Self::from_reader(std::io::BufReader::with_capacity(256 * 1024, file), options)
     }
     /// Open a workbook from any seekable byte source, such as a
     /// `Cursor<Vec<u8>>`.

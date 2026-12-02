@@ -169,24 +169,32 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                     pipeline.withdraw_strings();
                 }
             }
-            for cell in parsed.cells {
-                self.decoded_cells += 1;
-                let value = match cell.value {
-                    BufferedValue::Direct(value) => value,
-                    BufferedValue::SharedText(id) => {
-                        self.shared_string_value(id).map_err(|error| {
+            let count = parsed.cells.len();
+            let payload = self.row_payload_bytes.saturating_add(parsed.payload);
+            // push_cell's capacity never exceeds this, so it could not fail.
+            let capacity = row.cells.capacity().max(count.saturating_mul(2)).max(16);
+            if parsed.unresolved.is_empty()
+                && row.cells.is_empty()
+                && count <= self.limits.max_row_cells
+                && size_of::<Row>()
+                    .saturating_add(capacity.saturating_mul(size_of::<Cell>()))
+                    .saturating_add(payload)
+                    <= self.limits.max_row_bytes
+            {
+                self.decoded_cells += count as u64;
+                self.row_payload_bytes = payload;
+                row.cells = parsed.cells;
+            } else {
+                let mut unresolved = parsed.unresolved.into_iter().peekable();
+                for (position, mut cell) in parsed.cells.into_iter().enumerate() {
+                    self.decoded_cells += 1;
+                    if let Some((_, id)) = unresolved.next_if(|(at, _)| *at == position) {
+                        cell.value = self.shared_string_value(id).map_err(|error| {
                             error.with_part(self.xml.part()).with_cell(cell.address)
-                        })?
+                        })?;
                     }
-                };
-                self.push_cell(
-                    row,
-                    Cell {
-                        address: cell.address,
-                        value,
-                        style: cell.style,
-                    },
-                )?;
+                    self.push_cell(row, cell)?;
+                }
             }
             if self.options.includes_row(index) {
                 return Ok(Some(true));
