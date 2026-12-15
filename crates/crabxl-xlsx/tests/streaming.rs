@@ -69,6 +69,30 @@ fn resolves_nonstandard_parts_and_unescapes_names() {
 }
 
 #[test]
+fn content_types_use_extension_defaults_and_prefer_part_overrides() {
+    let mut parts = entries(&format!(
+        r#"<worksheet xmlns="{MAIN}"><sheetData><row><c><v>42</v></c></row></sheetData></worksheet>"#
+    ));
+    let original = parts[0].1.clone();
+    parts[0].1 = original.replace(
+        r#"<Override PartName="/book/workbook.xml""#,
+        r#"<Default Extension="XML""#,
+    );
+    let mut book = from_entries(&parts);
+    assert!(book.date_1904());
+    let row = book.rows("A & B").unwrap().next_row().unwrap().unwrap();
+    assert_eq!(row.cells[0].value, CellValue::Integer(42));
+
+    parts[0].1 = original
+        .replace(
+            r#"<Override PartName="/data/values.xml""#,
+            r#"<Default Extension="xml""#,
+        )
+        .replace("/book/workbook.xml", "/BOOK/WORKBOOK.XML");
+    assert!(from_entries(&parts).date_1904());
+}
+
+#[test]
 fn multiple_sheets_follow_relationship_ids_and_can_be_reopened() {
     let mut parts = entries(&format!(
         "<worksheet xmlns=\"{MAIN}\"><sheetData><row><c><v>1</v></c></row></sheetData></worksheet>"

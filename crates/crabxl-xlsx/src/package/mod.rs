@@ -175,7 +175,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
             .get(&workbook_part)
             .ok_or_else(|| invalid("Workbook content type is missing"))?;
         if !matches!(
-            workbook_type.as_str(),
+            workbook_type,
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
                 | "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"
                 | "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
@@ -211,7 +211,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.dialogsheet+xml"
                 }
             };
-            if content_types.get(&sheet.part).map(String::as_str) != Some(expected) {
+            if content_types.get(&sheet.part) != Some(expected) {
                 return Err(
                     invalid("Sheet content type does not match its relationship")
                         .with_part(sheet.part.clone()),
@@ -471,14 +471,32 @@ pub(crate) fn read_relationships<R: Read + Seek>(
     }
 }
 
+#[derive(Default)]
+struct ContentTypes {
+    overrides: HashMap<String, String>,
+    defaults: HashMap<String, String>,
+}
+
+impl ContentTypes {
+    fn get(&self, part: &str) -> Option<&str> {
+        if let Some(content_type) = self.overrides.get(&part.to_ascii_lowercase()) {
+            return Some(content_type);
+        }
+        let (_, extension) = part.rsplit('/').next()?.rsplit_once('.')?;
+        self.defaults
+            .get(&extension.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+}
+
 fn read_content_types<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     limits: ResourceLimits,
     remaining: &mut u64,
-) -> Result<HashMap<String, String>> {
+) -> Result<ContentTypes> {
     let part = "[Content_Types].xml";
     let mut xml = metadata_xml(archive, part, limits, remaining)?;
-    let mut types = HashMap::new();
+    let mut types = ContentTypes::default();
     loop {
         let frame = xml.next()?;
         match frame.event {
@@ -489,19 +507,29 @@ fn read_content_types<R: Read + Seek>(
             {
                 return Err(invalid("Invalid content types root").with_part(part));
             }
-            Event::Start(e)
-                if frame.scope == Scope::ContentTypes
-                    && frame.depth == 2
-                    && e.local_name().as_ref().as_bytes() == b"Override" =>
-            {
-                if types.len() >= limits.max_archive_entries {
+            Event::Start(e) if frame.scope == Scope::ContentTypes && frame.depth == 2 => {
+                let (entries, key, duplicate) = match e.local_name().as_ref().as_bytes() {
+                    b"Override" => (
+                        &mut types.overrides,
+                        resolve_part("", &required_attribute(&e, b"PartName")?)?,
+                        "Duplicate content type override",
+                    ),
+                    b"Default" => (
+                        &mut types.defaults,
+                        required_attribute(&e, b"Extension")?,
+                        "Duplicate content type default",
+                    ),
+                    _ => continue,
+                };
+                if entries.len() >= limits.max_archive_entries {
                     return Err(limit("Content type count limit exceeded").with_part(part));
                 }
-                let name = required_attribute(&e, b"PartName")?;
                 let content_type = required_attribute(&e, b"ContentType")?;
-                let name = resolve_part("", &name)?;
-                if types.insert(name, content_type).is_some() {
-                    return Err(invalid("Duplicate content type override").with_part(part));
+                if entries
+                    .insert(key.to_ascii_lowercase(), content_type)
+                    .is_some()
+                {
+                    return Err(invalid(duplicate).with_part(part));
                 }
             }
             Event::Eof => return Ok(types),
