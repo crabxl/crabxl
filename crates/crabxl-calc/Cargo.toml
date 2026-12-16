@@ -14,6 +14,10 @@ formualizer-eval = { version = "0.17", default-features = false }
 formualizer-parse = "4.4"
 formualizer-common = "4.4"
 
+# NOW and TODAY read the system clock where the target has one.
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+formualizer-eval = { version = "0.17", default-features = false, features = ["system-clock"] }
+
 [dev-dependencies]
 # Without a version, so publishing does not wait for crabxl-xlsx, which
 # depends on this crate.

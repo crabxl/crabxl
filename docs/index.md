@@ -117,7 +117,9 @@ crabxl = { version = "0.4.3", features = ["calc"] }
 programs that do not calculate formulas, such as pandas, see current results.
 Call it right before you save. A legacy array formula (entered with
 Ctrl+Shift+Enter) fills its whole range, as in Excel. Dynamic array and
-data-table formulas are not calculated.
+data-table formulas are not calculated. `NOW` and `TODAY` read the system
+clock in the local time zone; on `wasm32-unknown-unknown`, which has no clock,
+they return the start of 1970.
 
 A formula in a circular reference gets no result unless iterative
 calculation is on. `Workbook::set_iteration` turns it on in the file, as

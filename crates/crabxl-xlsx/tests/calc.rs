@@ -170,3 +170,86 @@ fn array_formulas_store_results_across_their_range() {
         );
     }
 }
+
+#[test]
+fn names_tables_and_other_sheets_resolve_from_the_file() {
+    use crabxl_core::features::{DefinedName, Table, TableColumn};
+    let mut writer = WorkbookWriter::new(Default::default()).unwrap();
+    writer.start_sheet("Sales Data").unwrap();
+    let rows = [
+        vec![
+            cell("A1", CellValue::text("Item")),
+            cell("B1", CellValue::text("Qty")),
+        ],
+        vec![
+            cell("A2", CellValue::text("a")),
+            cell("B2", CellValue::Integer(2)),
+        ],
+        vec![
+            cell("A3", CellValue::text("b")),
+            cell("B3", CellValue::Integer(5)),
+        ],
+    ];
+    for (index, cells) in rows.into_iter().enumerate() {
+        let index = RowIndex::new(index as u32).unwrap();
+        writer.write_row(&Row { index, cells }).unwrap();
+    }
+    writer.start_sheet("Report").unwrap();
+    let formulas = [
+        ("A1", "SUM(Sales[Qty])"),
+        ("A2", "Rate*'Sales Data'!B3"),
+        ("A3", "_xlfn.XLOOKUP(\"b\",Sales[Item],Sales[Qty])"),
+        ("A4", "Local"),
+    ];
+    for (row, (address, expression)) in formulas.into_iter().enumerate() {
+        let index = RowIndex::new(row as u32).unwrap();
+        let cells = vec![cell(address, stale(expression))];
+        writer.write_row(&Row { index, cells }).unwrap();
+    }
+    let source = writer.finish(Cursor::new(Vec::new())).unwrap();
+    let mut book = LoadedWorkbook::with_options(source, LoadOptions::default()).unwrap();
+    let data = book.sheet_id("Sales Data").unwrap();
+    let mut features = book.sheet_features(data).unwrap().clone();
+    features.tables.push(Table {
+        id: 1,
+        name: Some("Sales".into()),
+        display_name: "Sales".into(),
+        ref_range: "A1:B3".into(),
+        table_columns: ["Item", "Qty"]
+            .into_iter()
+            .zip(1..)
+            .map(|(name, id)| TableColumn {
+                id,
+                name: name.into(),
+                ..TableColumn::default()
+            })
+            .collect(),
+        ..Table::default()
+    });
+    book.set_sheet_features(data, features).unwrap();
+    let mut workbook = book.workbook_features().unwrap().clone();
+    workbook.defined_names.push(DefinedName::new("Rate", "0.5"));
+    let mut local = DefinedName::new("Local", "'Sales Data'!$B$2");
+    local.local_sheet_id = Some(1);
+    workbook.defined_names.push(local);
+    book.set_workbook_features(workbook).unwrap();
+    let (saved, _) = book
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+
+    // The data sheet stays unloaded, so its cells and table are read from the file.
+    let mut book =
+        LoadedWorkbook::with_options(Cursor::new(saved.into_inner()), LoadOptions::default())
+            .unwrap();
+    let stats = book.calculate().unwrap();
+    let (output, _) = book
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    let values = cached(output.into_inner());
+
+    assert_eq!((stats.calculated, stats.skipped), (4, 0));
+    assert_eq!(values["Report!A1"], CellValue::Number(7.0));
+    assert_eq!(values["Report!A2"], CellValue::Number(2.5));
+    assert_eq!(values["Report!A3"], CellValue::Number(5.0));
+    assert_eq!(values["Report!A4"], CellValue::Number(2.0));
+}
