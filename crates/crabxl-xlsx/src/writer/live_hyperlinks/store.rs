@@ -4,14 +4,14 @@ use std::io::{Read, SeekFrom};
 
 const SLOT_BYTES: u64 = 16;
 pub(in crate::writer) struct Store {
-    pub(in crate::writer) index: NamedTempFile,
-    pub(in crate::writer) values: NamedTempFile,
+    pub(in crate::writer) index: NamedSpool,
+    pub(in crate::writer) values: NamedSpool,
     pub(in crate::writer) count: u64,
     pub(in crate::writer) bytes: u64,
 }
 impl Store {
     pub(in crate::writer) fn heap_bytes(&self) -> usize {
-        self.index.path().as_os_str().len() + self.values.path().as_os_str().len()
+        self.index.path_bytes() + self.values.path_bytes()
     }
     pub(in crate::writer) fn validate(&self, group: u64) -> Result<()> {
         if group >= self.count {
@@ -129,7 +129,7 @@ impl Store {
             external: input[0] == 1,
         })
     }
-    pub(in crate::writer) fn into_files(self) -> [NamedTempFile; 2] {
+    pub(in crate::writer) fn into_files(self) -> [NamedSpool; 2] {
         [self.index, self.values]
     }
 }
@@ -174,14 +174,14 @@ fn store_io(cause: io::Error) -> Error {
 }
 
 pub(in crate::writer) struct Events {
-    pub(in crate::writer) output: BufWriter<NamedTempFile>,
+    pub(in crate::writer) output: BufWriter<NamedSpool>,
     pub(in crate::writer) count: u64,
 }
 impl Events {
     pub(in crate::writer) fn heap_bytes(&self) -> usize {
-        self.output.capacity() + self.output.get_ref().path().as_os_str().len()
+        self.output.capacity() + self.output.get_ref().path_bytes()
     }
-    pub(in crate::writer) fn into_file(self) -> NamedTempFile {
+    pub(in crate::writer) fn into_file(self) -> NamedSpool {
         self.output.into_parts().0
     }
     pub(in crate::writer) fn append(&mut self, address: CellAddress, group: u64) -> Result<()> {

@@ -73,7 +73,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
             }
             return Ok(data.into());
         }
-        let mut output = tempfile::tempfile().map_err(|error| {
+        let mut output = crate::spool::anonymous(None).map_err(|error| {
             crabxl_core::Error::caused_by(
                 crabxl_core::ErrorKind::Io,
                 "Cannot create encoded asset spool",
@@ -96,7 +96,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
             )
             .with_part(part));
         }
-        crabxl_core::BinaryPayload::from_file(output).map_err(|error| {
+        crate::spool::into_payload(output).map_err(|error| {
             crabxl_core::Error::caused_by(
                 crabxl_core::ErrorKind::Io,
                 "Cannot retain encoded asset spool",

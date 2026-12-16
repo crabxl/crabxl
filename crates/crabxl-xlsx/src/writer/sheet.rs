@@ -545,11 +545,11 @@ impl WorkbookWriter {
             + self
                 .sheets
                 .iter()
-                .map(|sheet| sheet.name.capacity() + sheet.file.path().as_os_str().len())
+                .map(|sheet| sheet.name.capacity() + sheet.file.path_bytes())
                 .sum::<usize>()
             + self.active.as_ref().map_or(0, |sheet| {
                 sheet.name.capacity()
-                    + sheet.output.get_ref().path().as_os_str().len()
+                    + sheet.output.get_ref().path_bytes()
                     + sheet.footer.as_ref().map_or(0, Vec::capacity)
                     + sheet.dimensions.heap_bytes()
             });
@@ -563,19 +563,14 @@ impl WorkbookWriter {
         {
             return Err(limit("Writer catalog budget exceeded"));
         }
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("crabxl-");
-        let file = match &self.options.temp_directory {
-            Some(directory) => builder.tempfile_in(directory),
-            None => builder.tempfile(),
-        }
-        .map_err(|error| io_error("Cannot create worksheet temporary file", error))?;
+        let file = crate::spool::named(self.options.temp_directory.as_deref(), Some("crabxl-"))
+            .map_err(|error| io_error("Cannot create worksheet temporary file", error))?;
         if self
             .style_bytes()
             .saturating_add(existing)
             .saturating_add(scratch_bytes)
             .saturating_add(name.capacity())
-            .saturating_add(file.path().as_os_str().len())
+            .saturating_add(file.path_bytes())
             .saturating_add(self.sheets.capacity() * size_of::<StoredSheet>())
             > self.options.max_metadata_bytes
         {

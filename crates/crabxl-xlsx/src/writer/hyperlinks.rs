@@ -8,8 +8,8 @@ const LINKS_END: &[u8] = b"</hyperlinks>";
 const RELS_END: &[u8] = b"</Relationships>";
 
 pub(super) struct LinkSpool {
-    declarations: BufWriter<NamedTempFile>,
-    relationships: BufWriter<NamedTempFile>,
+    declarations: BufWriter<NamedSpool>,
+    relationships: BufWriter<NamedSpool>,
     declaration_bytes: u64,
     relationship_bytes: u64,
     count: u64,
@@ -19,8 +19,8 @@ impl LinkSpool {
     pub(super) fn heap_bytes(&self) -> usize {
         self.declarations.capacity()
             + self.relationships.capacity()
-            + self.declarations.get_ref().path().as_os_str().len()
-            + self.relationships.get_ref().path().as_os_str().len()
+            + self.declarations.get_ref().path_bytes()
+            + self.relationships.get_ref().path_bytes()
     }
     pub(super) fn pending_sheet_bytes(&self) -> u64 {
         self.declaration_bytes + LINKS_START.len() as u64 + LINKS_END.len() as u64
@@ -28,7 +28,7 @@ impl LinkSpool {
     pub(super) fn pending_bytes(&self) -> u64 {
         self.pending_sheet_bytes() + RELS_END.len() as u64
     }
-    pub(super) fn into_files(self) -> [NamedTempFile; 2] {
+    pub(super) fn into_files(self) -> [NamedSpool; 2] {
         let (declarations, _) = self.declarations.into_parts();
         let (relationships, _) = self.relationships.into_parts();
         [declarations, relationships]
@@ -37,7 +37,7 @@ impl LinkSpool {
 
 impl WorkbookWriter {
     /// Spool a validated sparse row and its point hyperlinks. Link declarations
-    /// and relationships use owned disk files; RAM does not grow with link count.
+    /// and relationships use owned disk files on native and memory on wasm32.
     /// Feature footers and existing point declarations share the same output owner.
     /// Rejection does not partly commit the requested row or its link records;
     /// pending dimension-only rows follow normal sequential emission.
@@ -123,9 +123,7 @@ impl WorkbookWriter {
         let created = if new {
             let declarations = self.link_tempfile()?;
             let relationships = self.link_tempfile()?;
-            let bytes = declarations.path().as_os_str().len()
-                + relationships.path().as_os_str().len()
-                + buffers;
+            let bytes = declarations.path_bytes() + relationships.path_bytes() + buffers;
             if bytes.saturating_add(encoded.data.capacity()) > available {
                 return Err(limit(
                     "Hyperlink spool buffers and paths exceed metadata allowance",
@@ -190,15 +188,12 @@ impl WorkbookWriter {
         Ok(())
     }
 
-    fn link_tempfile(&self) -> Result<NamedTempFile> {
-        match &self.options.temp_directory {
-            Some(directory) => NamedTempFile::new_in(directory),
-            None => NamedTempFile::new(),
-        }
-        .map_err(|cause| io_error("Cannot create hyperlink temporary file", cause))
+    fn link_tempfile(&self) -> Result<NamedSpool> {
+        crate::spool::named(self.options.temp_directory.as_deref(), None)
+            .map_err(|cause| io_error("Cannot create hyperlink temporary file", cause))
     }
 
-    pub(super) fn finish_hyperlinks(&mut self) -> Result<(bool, Option<NamedTempFile>)> {
+    pub(super) fn finish_hyperlinks(&mut self) -> Result<(bool, Option<NamedSpool>)> {
         let Some(spool) = self
             .active
             .as_ref()
@@ -322,11 +317,8 @@ impl WorkbookWriter {
         }
         Ok((true, relationships))
     }
-    fn retire_link_file(&mut self, file: NamedTempFile) -> Result<()> {
-        let path = file.path().to_owned();
-        if let Err(cause) = file.close()
-            && cause.kind() != io::ErrorKind::NotFound
-        {
+    fn retire_link_file(&mut self, file: NamedSpool) -> Result<()> {
+        if let Err((path, cause)) = file.remove() {
             self.cleanup_paths.push(path);
             return Err(io_error("Cannot remove hyperlink temporary file", cause));
         }

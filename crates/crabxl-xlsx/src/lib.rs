@@ -8,6 +8,7 @@ mod parallel_deflate;
 mod pool;
 pub use pool::{drop_on_worker, max_threads, set_max_threads};
 mod reader;
+mod spool;
 mod styles;
 mod writer;
 mod xml;

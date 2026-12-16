@@ -208,7 +208,7 @@ impl WorkbookWriter {
                             .live_events
                             .as_ref()
                             .map_or(0, live_hyperlinks::Events::heap_bytes)
-                        + sheet.file.path().as_os_str().len()
+                        + sheet.file.path_bytes()
                         + sheet.relationships.as_ref().map_or(0, Vec::capacity)
                         + sheet
                             .features
@@ -217,7 +217,7 @@ impl WorkbookWriter {
                         + sheet
                             .relationship_spool
                             .as_ref()
-                            .map_or(0, |file| file.path().as_os_str().len())
+                            .map_or(0, |file| file.path_bytes())
                 })
                 .sum::<usize>()
             + self.active.as_ref().map_or(0, |sheet| {
@@ -226,7 +226,7 @@ impl WorkbookWriter {
                         .live_events
                         .as_ref()
                         .map_or(0, live_hyperlinks::Events::heap_bytes)
-                    + sheet.output.get_ref().path().as_os_str().len()
+                    + sheet.output.get_ref().path_bytes()
                     + sheet.footer.as_ref().map_or(0, Vec::capacity)
                     + sheet.relationships.as_ref().map_or(0, Vec::capacity)
                     + sheet
@@ -257,7 +257,7 @@ impl WorkbookWriter {
                             .as_ref()
                             .map_or(0, live_hyperlinks::Events::heap_bytes)
                         + sheet.output.capacity()
-                        + sheet.output.get_ref().path().as_os_str().len()
+                        + sheet.output.get_ref().path_bytes()
                         + sheet.dimensions.heap_bytes()
                         + sheet.comment_bytes()
                         + sheet.footer.as_ref().map_or(0, Vec::capacity)

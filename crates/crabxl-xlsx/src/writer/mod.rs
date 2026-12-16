@@ -15,6 +15,7 @@ pub(crate) use merged_rows::{MergedRowCells, next_merged_row};
 use crate::encode::{
     CellView, DateStyleIds, RowBuffer, StyleContext, ValueEncoding, validate_xml_text,
 };
+use crate::spool::{NamedSpool, NamedSpoolExt};
 use crabxl_core::{
     CellStyle, DateEpoch, Error, ErrorKind, MAX_COLUMNS, Result, Row, RowIndex, StyleCatalog,
     StyleId, StyleLimits, StyleRegistry,
@@ -23,7 +24,6 @@ use std::{
     io::{self, BufReader, BufWriter, Seek, Write},
     path::PathBuf,
 };
-use tempfile::NamedTempFile;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 use crate::xml::{MAIN_URI as MAIN, OFFICE_REL_URI as REL};
@@ -70,9 +70,10 @@ pub enum StyleWritePolicy {
 pub struct WriteOptions {
     /// ZIP level 0..=9: 0 stores without compression; 1..=9 uses Deflate.
     /// None retains the backend default (6). Worksheets of 4 MiB or more are
-    /// compressed on up to 4 threads.
+    /// compressed on up to 4 threads on native targets.
     pub compression_level: Option<u8>,
     /// Owned temporary files are created here; None uses the system directory.
+    /// On wasm32, spools live in memory and this setting is ignored.
     pub temp_directory: Option<PathBuf>,
     /// Buffer for the one active worksheet's temporary file.
     pub buffer_bytes: usize,
@@ -146,10 +147,10 @@ struct StoredSheet {
     kind: crate::SheetKind,
     id: usize,
     name: String,
-    file: NamedTempFile,
+    file: NamedSpool,
     visibility: crabxl_core::SheetVisibility,
     relationships: Option<Vec<u8>>,
-    relationship_spool: Option<NamedTempFile>,
+    relationship_spool: Option<NamedSpool>,
     live_events: Option<live_hyperlinks::Events>,
     live_insert: Option<(u64, bool)>,
     features: Option<Box<crate::features::package::SheetOutput>>,
@@ -157,7 +158,7 @@ struct StoredSheet {
 struct ActiveSheet {
     id: usize,
     name: String,
-    output: BufWriter<NamedTempFile>,
+    output: BufWriter<NamedSpool>,
     bytes: u64,
     last_row: Option<RowIndex>,
     footer: Option<Vec<u8>>,

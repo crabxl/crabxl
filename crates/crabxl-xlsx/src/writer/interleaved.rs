@@ -81,7 +81,7 @@ impl WorkbookWriter {
             active.output.seek(std::io::SeekFrom::Start(0))?;
             active.output.write_all(&header)?;
             active.output.flush()?;
-            active.output.get_ref().as_file().set_len(bytes)
+            active.output.get_mut().set_spool_len(bytes)
         })();
         if let Err(error) = rewrite {
             self.poisoned = true;
@@ -189,7 +189,7 @@ impl WorkbookWriter {
             active.output.seek(std::io::SeekFrom::Start(0))?;
             active.output.write_all(&header)?;
             active.output.flush()?;
-            active.output.get_ref().as_file().set_len(bytes)
+            active.output.get_mut().set_spool_len(bytes)
         })();
         if let Err(error) = rewrite {
             self.poisoned = true;
@@ -742,7 +742,7 @@ impl WorkbookWriter {
                 .seek(std::io::SeekFrom::Start(active.header_prefix_bytes))?;
             active.output.write_all(&header.data)?;
             active.output.flush()?;
-            active.output.get_ref().as_file().set_len(bytes)
+            active.output.get_mut().set_spool_len(bytes)
         })();
         if let Err(cause) = rewrite {
             self.poisoned = true;

@@ -101,11 +101,8 @@ impl WorkbookWriter {
                 remaining.push(path);
             }
         }
-        let mut cleanup = |file: NamedTempFile| {
-            let path = file.path().to_owned();
-            if let Err(error) = file.close()
-                && error.kind() != io::ErrorKind::NotFound
-            {
+        let mut cleanup = |file: NamedSpool| {
+            if let Err((path, error)) = file.remove() {
                 if first_error.is_none() {
                     first_error = Some(io_error("Cannot remove writer temporary file", error));
                 }
@@ -232,14 +229,9 @@ impl WorkbookWriter {
                 "worksheets"
             };
             let part = format!("xl/{folder}/sheet{}.xml", index + 1);
-            let size = sheet
-                .file
-                .as_file()
-                .metadata()
-                .map_err(|error| {
-                    io_error("Cannot inspect worksheet temporary file", error).with_part(&part)
-                })?
-                .len();
+            let size = sheet.file.spool_len().map_err(|error| {
+                io_error("Cannot inspect worksheet temporary file", error).with_part(&part)
+            })?;
             let parallel = if sheet.live_events.is_none() {
                 crate::parallel_deflate::threads(self.options.compression_level, size)
             } else {
@@ -260,7 +252,7 @@ impl WorkbookWriter {
                 let (body, envelope) = sheet
                     .live_insert
                     .ok_or_else(|| state("Missing deferred hyperlink insertion position"))?;
-                io::copy(&mut sheet.file.as_file_mut().take(body), &mut zip)
+                io::copy(&mut (&mut sheet.file).take(body), &mut zip)
                     .map_err(|cause| io_error("Cannot package live hyperlink worksheet", cause))?;
                 let maximum = live_maximum;
                 let store = self
@@ -279,7 +271,7 @@ impl WorkbookWriter {
                     self.options.max_sheet_bytes.saturating_sub(size),
                     &mut identity,
                 )?;
-                io::copy(sheet.file.as_file_mut(), &mut zip)
+                io::copy(&mut sheet.file, &mut zip)
                     .map_err(|cause| io_error("Cannot finish live worksheet footer", cause))?;
                 external
             } else if let Some(threads) = parallel {
@@ -290,10 +282,7 @@ impl WorkbookWriter {
                         self.options.temp_directory.as_deref(),
                     )?;
                     io::copy(
-                        &mut BufReader::with_capacity(
-                            self.options.buffer_bytes,
-                            sheet.file.as_file_mut(),
-                        ),
+                        &mut BufReader::with_capacity(self.options.buffer_bytes, &mut sheet.file),
                         &mut packed,
                     )?;
                     packed.finish_into(&mut zip, &part)
@@ -304,10 +293,7 @@ impl WorkbookWriter {
                 false
             } else {
                 io::copy(
-                    &mut BufReader::with_capacity(
-                        self.options.buffer_bytes,
-                        sheet.file.as_file_mut(),
-                    ),
+                    &mut BufReader::with_capacity(self.options.buffer_bytes, &mut sheet.file),
                     &mut zip,
                 )
                 .map_err(|error| {
@@ -353,10 +339,8 @@ impl WorkbookWriter {
             if let Some(file) = &mut sheet.relationship_spool {
                 let part = format!("xl/worksheets/_rels/sheet{}.xml.rels", index + 1);
                 let size = file
-                    .as_file()
-                    .metadata()
-                    .map_err(|cause| io_error("Cannot inspect hyperlink spool", cause))?
-                    .len();
+                    .spool_len()
+                    .map_err(|cause| io_error("Cannot inspect hyperlink spool", cause))?;
                 start_part(
                     &mut zip,
                     &part,
@@ -364,7 +348,7 @@ impl WorkbookWriter {
                 )?;
                 file.rewind()
                     .map_err(|cause| io_error("Cannot rewind hyperlink relationships", cause))?;
-                io::copy(file.as_file_mut(), &mut zip).map_err(|cause| {
+                io::copy(file, &mut zip).map_err(|cause| {
                     io_error("Cannot package hyperlink relationships", cause).with_part(&part)
                 })?;
             }

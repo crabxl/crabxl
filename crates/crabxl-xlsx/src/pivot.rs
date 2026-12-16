@@ -351,7 +351,7 @@ impl<'a> PivotRecords<'a> {
     }
 }
 
-/// Encode cache records to an owned disk source using one record at a time.
+/// Encode cache records to an owned spool using one record at a time.
 pub fn write_pivot_records(
     records: impl IntoIterator<Item = Vec<PivotValue>>,
     limits: crabxl_core::ResourceLimits,
@@ -364,7 +364,7 @@ pub fn write_pivot_records(
             error,
         )
     };
-    let mut file = tempfile::tempfile().map_err(error)?;
+    let mut file = crate::spool::anonymous(None).map_err(error)?;
     let prefix = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><pivotCacheRecords xmlns=\"{}\" count=\"",
         crate::xml::MAIN_URI
@@ -424,10 +424,7 @@ pub fn write_pivot_records(
     file.seek(SeekFrom::Start(prefix.len() as u64))
         .map_err(error)?;
     write!(file, "{count:010}").map_err(error)?;
-    Ok((
-        crabxl_core::BinaryPayload::from_file(file).map_err(error)?,
-        count,
-    ))
+    Ok((crate::spool::into_payload(file).map_err(error)?, count))
 }
 
 pub(crate) const REL_CACHE: &str =

@@ -5,12 +5,12 @@
 
 use crate::{
     memory_allowance,
+    spool::{self, AnonymousSpool},
     xml::{Scope, XmlStream},
 };
 use crabxl_core::{CellValue, Error, ErrorKind, MemoryPolicy, ResourceLimits, Result};
 use quick_xml::events::Event;
 use std::{
-    fs::File,
     io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::Arc,
@@ -24,7 +24,7 @@ pub enum SharedStringStorage {
     Auto,
     /// Require the complete table to fit the managed memory allowance.
     Memory,
-    /// Use disk for both payloads and index, with a bounded decoded cache.
+    /// Spool payloads and index to disk, or to memory on wasm32.
     Disk,
 }
 
@@ -43,6 +43,7 @@ pub struct SharedStringOptions {
     /// Maximum actual entries; declared uniqueCount is never an allocation request.
     pub max_entries: u64,
     /// Directory for owned temporary files; None uses the system temporary directory.
+    /// Ignored on wasm32.
     pub temp_directory: Option<PathBuf>,
 }
 impl Default for SharedStringOptions {
@@ -71,7 +72,7 @@ pub struct SharedStringStats {
     pub entries: u64,
     /// Whether payloads and index were spilled to owned files.
     pub disk_backed: bool,
-    /// Retained table/cache allocation estimate, including allocated slots.
+    /// Retained table/cache allocation estimate, including allocated slots and RAM spools.
     pub managed_bytes: usize,
     /// Combined data and fixed-width index size; OS page cache is additional.
     pub temp_bytes: u64,
@@ -138,26 +139,47 @@ impl EntryView<'_> {
     }
 }
 struct Disk {
-    data: BufWriter<File>,
-    index: BufWriter<File>,
+    data: BufWriter<AnonymousSpool>,
+    index: BufWriter<AnonymousSpool>,
     bytes: u64,
     payload_bytes: u64,
+    #[cfg(target_arch = "wasm32")]
+    allowance: usize,
 }
 impl Disk {
-    fn new(options: &SharedStringOptions) -> Result<Self> {
+    fn new(options: &SharedStringOptions, allowance: usize) -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = allowance;
         let file = || {
-            match &options.temp_directory {
-                Some(path) => tempfile::tempfile_in(path),
-                None => tempfile::tempfile(),
-            }
-            .map_err(|e| io_error("Cannot create shared-string temporary file", e))
+            spool::anonymous(options.temp_directory.as_deref())
+                .map_err(|e| io_error("Cannot create shared-string temporary file", e))
         };
         Ok(Self {
             data: BufWriter::new(file()?),
             index: BufWriter::new(file()?),
             bytes: 0,
             payload_bytes: 0,
+            #[cfg(target_arch = "wasm32")]
+            allowance,
         })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retained_bytes(&self) -> usize {
+        0
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn retained_bytes(&self) -> usize {
+        self.data.get_ref().get_ref().capacity() + self.index.get_ref().get_ref().capacity()
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn check_allowance(&self, bytes: u64) -> Result<()> {
+        if bytes > self.allowance as u64 {
+            return Err(Error::new(
+                ErrorKind::MemoryBudgetExceeded,
+                "Shared-string spool exceeds memory allowance",
+            ));
+        }
+        Ok(())
     }
     fn push(&mut self, entry: EntryView<'_>, maximum: u64) -> Result<()> {
         let length = if let EntryView::Rich(value) = entry {
@@ -177,6 +199,8 @@ impl Disk {
             .and_then(|n| n.checked_add(length))
             .filter(|n| *n <= maximum)
             .ok_or_else(|| limit("Shared-string temporary byte limit exceeded"))?;
+        #[cfg(target_arch = "wasm32")]
+        self.check_allowance(next)?;
         self.index
             .write_all(&self.payload_bytes.to_le_bytes())
             .map_err(|e| io_error("Cannot write shared-string index", e))?;
@@ -199,6 +223,8 @@ impl Disk {
             crate::rich_text::write_stored(&mut self.data, value)
                 .map_err(|e| io_error("Cannot write rich shared-string payload", e))?;
         }
+        #[cfg(target_arch = "wasm32")]
+        self.check_allowance(self.retained_bytes() as u64)?;
         self.payload_bytes += length;
         self.bytes = next;
         Ok(())
@@ -210,6 +236,8 @@ impl Disk {
         self.index
             .flush()
             .map_err(|e| io_error("Cannot flush shared-string index", e))?;
+        #[cfg(target_arch = "wasm32")]
+        self.check_allowance(self.retained_bytes() as u64)?;
         Ok(())
     }
 }
@@ -280,7 +308,7 @@ impl SharedStrings {
             },
         };
         if options.storage == SharedStringStorage::Disk {
-            table.disk = Some(Disk::new(options)?);
+            table.disk = Some(Disk::new(options, allowance)?);
         }
         let mut xml = XmlStream::new(input, part, limits.max_part_bytes, limits);
         let mut root = false;
@@ -351,8 +379,11 @@ impl SharedStrings {
         }
         if let Some(disk) = &mut table.disk {
             disk.finish()?;
-            table.stats.disk_backed = true;
+            table.stats.disk_backed = !cfg!(target_arch = "wasm32");
             table.stats.temp_bytes = disk.bytes;
+            table.cache_maximum = table
+                .cache_maximum
+                .min(allowance.saturating_sub(disk.retained_bytes()));
             table.initialize_cache()?;
         }
         Ok(table)
@@ -401,7 +432,7 @@ impl SharedStrings {
                         "Shared-string table exceeds memory allowance",
                     ));
                 }
-                let mut disk = Disk::new(options)?;
+                let mut disk = Disk::new(options, allowance)?;
                 if rich {
                     for old in self.memory.iter() {
                         disk.push(old.view(), options.max_temp_bytes)?;
@@ -651,7 +682,7 @@ impl SharedStrings {
         {
             return self.limit_managed_bytes(maximum);
         }
-        let mut disk = Disk::new(options)?;
+        let mut disk = Disk::new(options, maximum)?;
         if self.stats.rich_text_preserved {
             for entry in self.memory.iter() {
                 disk.push(entry.view(), options.max_temp_bytes)?;
@@ -676,25 +707,25 @@ impl SharedStrings {
             }
         }
         disk.finish()?;
-        self.stats.disk_backed = true;
+        self.stats.disk_backed = !cfg!(target_arch = "wasm32");
         self.stats.temp_bytes = disk.bytes;
+        self.cache_policy_maximum = options.cache_bytes.min(maximum);
+        self.cache_maximum = self
+            .cache_policy_maximum
+            .min(maximum.saturating_sub(disk.retained_bytes()));
         self.disk = Some(disk);
         self.memory = Arc::default();
         self.plain_memory = Arc::default();
         self.shared_memory = Arc::default();
         self.cache = Vec::new();
         self.cache_payload = 0;
-        self.cache_policy_maximum = options.cache_bytes.min(maximum);
-        self.cache_maximum = self.cache_policy_maximum;
         self.stats.managed_bytes = 0;
         self.initialize_cache()
     }
     pub(crate) fn minimum_managed_bytes(&self) -> usize {
-        if self.disk.is_some() {
-            0
-        } else {
-            self.stats.managed_bytes
-        }
+        self.disk
+            .as_ref()
+            .map_or(self.stats.managed_bytes, Disk::retained_bytes)
     }
     /// Shrink optional decoded cache before another jointly managed component grows.
     pub(crate) fn limit_managed_bytes(&mut self, maximum: usize) -> Result<()> {
@@ -707,7 +738,15 @@ impl SharedStrings {
             }
             return Ok(());
         }
-        self.cache_maximum = maximum.min(self.cache_policy_maximum);
+        let cache_allowance = maximum
+            .checked_sub(self.minimum_managed_bytes())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::MemoryBudgetExceeded,
+                    "Shared-string spool exceeds aggregate allowance",
+                )
+            })?;
+        self.cache_maximum = cache_allowance.min(self.cache_policy_maximum);
         let slots = self
             .cache
             .capacity()
@@ -736,7 +775,13 @@ impl SharedStrings {
         Ok(())
     }
     pub(crate) fn stats(&self) -> SharedStringStats {
-        self.stats
+        SharedStringStats {
+            managed_bytes: self
+                .stats
+                .managed_bytes
+                .saturating_add(self.disk.as_ref().map_or(0, Disk::retained_bytes)),
+            ..self.stats
+        }
     }
     pub(crate) fn shares_values(&self) -> bool {
         self.share_values

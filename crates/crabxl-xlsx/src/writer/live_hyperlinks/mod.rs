@@ -128,12 +128,9 @@ impl WorkbookWriter {
         self.stats.peak_temp_bytes = self.stats.peak_temp_bytes.max(self.temporary_bytes);
         Ok(())
     }
-    fn live_link_tempfile(&self) -> Result<NamedTempFile> {
-        match &self.options.temp_directory {
-            Some(directory) => NamedTempFile::new_in(directory),
-            None => NamedTempFile::new(),
-        }
-        .map_err(|cause| io_error("Cannot create live hyperlink temporary file", cause))
+    fn live_link_tempfile(&self) -> Result<NamedSpool> {
+        crate::spool::named(self.options.temp_directory.as_deref(), None)
+            .map_err(|cause| io_error("Cannot create live hyperlink temporary file", cause))
     }
     /// Append owner events referencing live hyperlink groups. Row cells are
     /// serialized immediately; metadata is resolved only by finish.
@@ -180,12 +177,7 @@ impl WorkbookWriter {
                 .saturating_sub(self.catalog_bytes())
                 .saturating_sub(self.style_memory_bytes());
             let file = self.live_link_tempfile()?;
-            if self
-                .options
-                .buffer_bytes
-                .saturating_add(file.path().as_os_str().len())
-                > available
-            {
+            if self.options.buffer_bytes.saturating_add(file.path_bytes()) > available {
                 return Err(limit(
                     "Live hyperlink event buffer exceeds metadata allowance",
                 ));

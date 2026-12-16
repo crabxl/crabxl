@@ -36,12 +36,16 @@ static MAX_THREADS: AtomicUsize = AtomicUsize::new(0);
 /// Use at most `threads` threads at once, counting the calling thread.
 /// 1 reads and writes on the calling thread only. 0 restores the default:
 /// `CRABXL_MAX_THREADS`, or else the CPUs this process may use.
+/// On wasm32, all work runs on the calling thread regardless of this setting.
 pub fn set_max_threads(threads: usize) {
     MAX_THREADS.store(threads, Ordering::Relaxed);
 }
 
 /// The most threads CrabXL uses at once, counting the calling thread.
 pub fn max_threads() -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
     match MAX_THREADS.load(Ordering::Relaxed) {
         0 => default_threads(),
         threads => threads,
