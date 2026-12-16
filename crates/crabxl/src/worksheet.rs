@@ -774,6 +774,36 @@ impl<'a> Worksheet<'a> {
         }
         Ok(removed)
     }
+    /// Excel 365 threaded comments on this worksheet.
+    pub fn threaded_comments(&mut self) -> Result<Vec<crate::features::ThreadedComment>> {
+        Ok(self
+            .book
+            .engine
+            .sheet_features(self.id)?
+            .threaded_comments
+            .clone())
+    }
+    /// Add or replace an Excel 365 threaded comment (matched by `id`).
+    pub fn add_threaded_comment(
+        &mut self,
+        comment: crate::features::ThreadedComment,
+    ) -> Result<()> {
+        let mut features = self.features()?;
+        features
+            .threaded_comments
+            .retain(|existing| existing.id != comment.id);
+        features.threaded_comments.push(comment);
+        self.book.engine.set_sheet_features(self.id, features)
+    }
+    /// Replace all Excel 365 threaded comments on this worksheet.
+    pub fn set_threaded_comments(
+        &mut self,
+        comments: Vec<crate::features::ThreadedComment>,
+    ) -> Result<()> {
+        let mut features = self.features()?;
+        features.threaded_comments = comments;
+        self.book.engine.set_sheet_features(self.id, features)
+    }
     /// The hyperlink of a cell.
     pub fn hyperlink(&mut self, at: impl IntoCellRef) -> Result<Option<Hyperlink>> {
         let at = at.into_cell_ref()?;

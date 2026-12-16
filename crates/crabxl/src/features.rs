@@ -9,6 +9,7 @@ use crate::style::PartialStyle;
 use crate::value::Temporal;
 use crate::{Error, ErrorKind, Result};
 use crabxl_core::features as core;
+pub use crabxl_core::features::{CommentMention, Person, ThreadedComment};
 pub use crabxl_core::{Pane, PanePosition, PaneState, Selection, SheetView, SheetViews, ViewMode};
 
 /// A comparison for data validation and conditional formats.

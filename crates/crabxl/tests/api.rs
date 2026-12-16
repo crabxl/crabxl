@@ -924,3 +924,51 @@ fn iterative_calculation_setting_round_trips_and_calculates() {
     book.calculate().unwrap();
     assert_eq!(value(&mut book), Value::Blank);
 }
+
+#[test]
+fn threaded_comments_and_persons_round_trip_through_workbook_api() {
+    use crabxl::features::{Person, ThreadedComment};
+
+    let mut book = Workbook::new().unwrap();
+    let mut alice = Person::new("{11111111-1111-1111-1111-111111111111}", "Alice");
+    alice.user_id = Some("alice@example.com".into());
+    book.add_person(alice.clone()).unwrap();
+
+    let comment = ThreadedComment::new(
+        "B2".parse().unwrap(),
+        "{22222222-2222-2222-2222-222222222222}",
+        alice.id.clone(),
+        "Verify Q4 total",
+    );
+    {
+        let mut sheet = book.add_worksheet("Review").unwrap();
+        sheet.set_value("B2", 100).unwrap();
+        sheet.add_threaded_comment(comment.clone()).unwrap();
+    }
+
+    let mut book = reopen(&mut book);
+    assert_eq!(book.persons().unwrap(), vec![alice]);
+    assert_eq!(
+        book.worksheet("Review")
+            .unwrap()
+            .threaded_comments()
+            .unwrap(),
+        vec![comment]
+    );
+
+    // Clearing threaded comments and persons removes both parts cleanly.
+    book.worksheet("Review")
+        .unwrap()
+        .set_threaded_comments(Vec::new())
+        .unwrap();
+    book.set_persons(Vec::new()).unwrap();
+    let mut book = reopen(&mut book);
+    assert!(book.persons().unwrap().is_empty());
+    assert!(
+        book.worksheet("Review")
+            .unwrap()
+            .threaded_comments()
+            .unwrap()
+            .is_empty()
+    );
+}

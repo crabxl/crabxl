@@ -21,6 +21,7 @@ pub use complex::{
 pub use pivot::{PivotCache, PivotTable, PivotValue};
 mod protection;
 mod table;
+mod threaded_comment;
 mod validation;
 
 pub use auto_filter::*;
@@ -31,6 +32,7 @@ pub use header_footer::*;
 pub use properties::*;
 pub use protection::*;
 pub use table::*;
+pub use threaded_comment::*;
 pub use validation::*;
 
 /// Features that belong to one worksheet.
@@ -66,6 +68,8 @@ pub struct SheetFeatures {
     pub tables: Vec<Table>,
     /// Cell comments (notes) from the comments part and its VML drawing.
     pub comments: Vec<Comment>,
+    /// Excel 365 threaded comments from the worksheet's threadedComments part.
+    pub threaded_comments: Vec<ThreadedComment>,
     /// Worksheet `<scenarios>` (what-if input sets), kept as an element tree.
     pub scenarios: Option<crate::XmlElement>,
 }
@@ -181,6 +185,11 @@ impl SheetFeatures {
                 .iter()
                 .map(|item| size_of::<Comment>() + item.heap_bytes())
                 .sum::<usize>()
+            + self
+                .threaded_comments
+                .iter()
+                .map(|item| size_of::<ThreadedComment>() + item.heap_bytes())
+                .sum::<usize>()
     }
 }
 
@@ -195,6 +204,8 @@ pub struct WorkbookFeatures {
     pub external_links: Option<Vec<ExternalLink>>,
     /// Explicit replacement of metadata and rich-value roots; None preserves originals.
     pub metadata: Option<Vec<WorkbookMetadata>>,
+    /// Explicit replacement of Excel 365 person directory (`xl/persons/person.xml`); None preserves originals.
+    pub persons: Option<Vec<Person>>,
     /// `<definedNames>`, including print areas and print titles.
     pub defined_names: Vec<DefinedName>,
     /// `<workbookProtection>`.
@@ -221,6 +232,12 @@ impl WorkbookFeatures {
             .flatten()
             .map(|part| size_of::<WorkbookMetadata>() + part.heap_bytes())
             .sum::<usize>()
+            + self
+                .persons
+                .iter()
+                .flatten()
+                .map(|person| size_of::<Person>() + person.heap_bytes())
+                .sum::<usize>()
             + self
                 .external_links
                 .iter()

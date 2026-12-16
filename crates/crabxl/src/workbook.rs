@@ -415,6 +415,21 @@ impl Workbook {
         features.properties = properties;
         self.engine.set_workbook_features(features)
     }
+    /// The Excel 365 person directory used by threaded comments.
+    pub fn persons(&mut self) -> Result<Vec<crate::features::Person>> {
+        Ok(self.engine.persons()?.to_vec())
+    }
+    /// Add or replace an entry (matched by `id`) in the Excel 365 person directory.
+    pub fn add_person(&mut self, person: crate::features::Person) -> Result<()> {
+        let mut persons = self.engine.persons()?.to_vec();
+        persons.retain(|existing| existing.id != person.id);
+        persons.push(person);
+        self.engine.set_persons(persons)
+    }
+    /// Replace the Excel 365 person directory.
+    pub fn set_persons(&mut self, persons: Vec<crate::features::Person>) -> Result<()> {
+        self.engine.set_persons(persons)
+    }
 
     /// Calculate every formula and store the results as cached values.
     /// Circular references are calculated iteratively when the workbook's

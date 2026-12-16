@@ -18,6 +18,8 @@ pub(crate) struct SourceParts {
     pub comments: Option<(String, String)>,
     /// Relationship id and part name of the legacy VML drawing.
     pub vml: Option<(String, String)>,
+    /// Relationship id and part name of the threaded comments part.
+    pub threaded_comments: Option<(String, String)>,
     /// Spreadsheet drawing relationship and part.
     pub drawing: Option<(String, String)>,
     pub pivots: Vec<(String, String)>,
@@ -301,6 +303,15 @@ impl<R: Read + Seek> WorkbookReader<R> {
         if let Some(id) = comment_ids.first() {
             sources.comments = Some(((*id).clone(), target(id)?));
         }
+        let mut threaded_ids: Vec<&String> = relationships
+            .iter()
+            .filter(|(_, rel)| !rel.external && kind_is(&rel.kind, "threadedComment"))
+            .map(|(id, _)| id)
+            .collect();
+        threaded_ids.sort();
+        if let Some(id) = threaded_ids.first() {
+            sources.threaded_comments = Some(((*id).clone(), target(id)?));
+        }
         for (_, table_part) in &sources.tables {
             let mut xml = self.part_stream(table_part)?;
             features.tables.push(
@@ -318,6 +329,11 @@ impl<R: Read + Seek> WorkbookReader<R> {
                 super::comment::apply_vml(&bytes, &mut features.comments)
                     .map_err(|error| error.with_part(vml_part))?;
             }
+        }
+        if let Some((_, threaded_part)) = &sources.threaded_comments {
+            let mut xml = self.part_stream(threaded_part)?;
+            features.threaded_comments = super::threaded_comment::read_comments(&mut xml)
+                .map_err(|error| error.with_part(threaded_part))?;
         }
         if let Some((id, part)) = &sources.printer {
             let data = self.part_payload(part)?;
@@ -585,6 +601,8 @@ pub(crate) struct PartNumbers {
     pub table_file: u32,
     pub table_id: u64,
     pub comments_file: u32,
+    pub threaded_comments_file: u32,
+    pub person_file: u32,
     pub vml_file: u32,
     pub drawing_file: u32,
     pub image_file: u32,
@@ -605,6 +623,8 @@ impl Default for PartNumbers {
             table_file: 1,
             table_id: 1,
             comments_file: 1,
+            threaded_comments_file: 1,
+            person_file: 1,
             vml_file: 1,
             drawing_file: 1,
             image_file: 1,
@@ -773,6 +793,24 @@ pub(crate) fn build_sheet_output(
         output.parts.push(OutputPart {
             name,
             content_type: CT_VML.into(),
+            bytes: bytes.into(),
+        });
+    }
+    if !features.threaded_comments.is_empty() {
+        let name = numbers.next_name(
+            |n| &mut n.threaded_comments_file,
+            ("xl/threadedComments/threadedComment", ".xml"),
+        );
+        let mut bytes = Vec::new();
+        super::threaded_comment::write_comments(&mut bytes, &features.threaded_comments)?;
+        output.relationships.push(OutputRelationship {
+            id: allocate("threadedComments"),
+            kind: REL_THREADED_COMMENTS.into(),
+            target: relative_target(sheet_part, &name),
+        });
+        output.parts.push(OutputPart {
+            name,
+            content_type: CT_THREADED_COMMENTS.into(),
             bytes: bytes.into(),
         });
     }

@@ -534,6 +534,37 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
     pub fn remove_external_links(&mut self) -> Result<()> {
         self.set_external_links(Vec::new())
     }
+    /// Excel 365 person directory from `xl/persons/person.xml`.
+    pub fn persons(&mut self) -> Result<&[crabxl_core::features::Person]> {
+        self.ensure_workbook_features()?;
+        if self
+            .workbook_features
+            .as_ref()
+            .is_some_and(|state| state.current.persons.is_none())
+        {
+            let persons = self.editor.book.persons()?;
+            let bytes = persons
+                .iter()
+                .map(|item| size_of::<crabxl_core::features::Person>() + item.heap_bytes())
+                .sum::<usize>();
+            self.reserve_feature_replacement(0, bytes.saturating_mul(2))?;
+            if let Some(state) = &mut self.workbook_features {
+                state.source.persons = Some(persons.clone());
+                state.current.persons = Some(persons);
+            }
+        }
+        Ok(self
+            .workbook_features
+            .as_ref()
+            .and_then(|state| state.current.persons.as_deref())
+            .unwrap_or(&[]))
+    }
+    /// Replace the Excel 365 person directory. An empty list removes `xl/persons/person.xml`.
+    pub fn set_persons(&mut self, persons: Vec<crabxl_core::features::Person>) -> Result<()> {
+        let mut features = self.workbook_features()?.clone();
+        features.persons = Some(persons);
+        self.set_workbook_features(features)
+    }
     /// XLSX-family format declared by the original package.
     pub fn source_workbook_format(&self) -> crabxl_core::features::WorkbookFormat {
         self.editor.book.workbook_format()

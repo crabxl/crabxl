@@ -627,3 +627,64 @@ fn excel365_sheet_catalog_edits_and_repeat_saves_stay_valid() {
     let sheets: Vec<_> = reader.sheets().iter().map(|s| s.name()).collect();
     assert_eq!(sheets, vec!["Dashboard", "Summary"]);
 }
+
+#[test]
+fn excel365_threaded_comments_and_persons_read_edit_and_round_trip() {
+    use crabxl_core::features::{CommentMention, Person, ThreadedComment};
+
+    let bytes = excel365_corpus();
+    let mut book = LoadedWorkbook::with_options(Cursor::new(&bytes), Default::default()).unwrap();
+
+    // Read existing person directory and threaded comments.
+    let mut persons = book.persons().unwrap().to_vec();
+    assert_eq!(persons.len(), 1);
+    assert_eq!(persons[0].display_name.as_ref(), "Alice");
+    let dash = book.sheet_id("Dashboard").unwrap();
+    let mut features = book.sheet_features(dash).unwrap().clone();
+    assert_eq!(features.threaded_comments.len(), 1);
+    assert_eq!(
+        features.threaded_comments[0].text.as_ref(),
+        "Check Q1 numbers"
+    );
+
+    // Add a second person and a reply with an @mention.
+    let bob = Person {
+        user_id: Some("bob@example.com".into()),
+        provider_id: Some("None".into()),
+        ..Person::new("{77777777-7777-7777-7777-777777777777}", "Bob")
+    };
+    persons.push(bob.clone());
+    book.set_persons(persons).unwrap();
+
+    let mut reply = ThreadedComment::new(
+        "A1".parse().unwrap(),
+        "{88888888-8888-8888-8888-888888888888}",
+        bob.id.clone(),
+        "@Alice confirmed",
+    );
+    reply.parent_id = Some(features.threaded_comments[0].id.clone());
+    reply.timestamp = Some("2026-01-02T12:00:00.00".into());
+    reply.mentions.push(CommentMention {
+        mention_person_id: "{33333333-3333-3333-3333-333333333333}".into(),
+        mention_id: "{99999999-9999-9999-9999-999999999999}".into(),
+        start_index: 0,
+        length: 6,
+    });
+    features.threaded_comments[0].done = Some(true);
+    features.threaded_comments.push(reply);
+    book.set_sheet_features(dash, features.clone()).unwrap();
+
+    let (out, _) = book
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    let saved_bytes = out.into_inner();
+    let mut reader = WorkbookReader::new(Cursor::new(&saved_bytes)).unwrap();
+    let reread_persons = reader.persons().unwrap();
+    assert_eq!(reread_persons.len(), 2);
+    assert_eq!(reread_persons[1], bob);
+    let reread_features = reader.sheet_features("Dashboard").unwrap();
+    assert_eq!(
+        reread_features.threaded_comments,
+        features.threaded_comments
+    );
+}

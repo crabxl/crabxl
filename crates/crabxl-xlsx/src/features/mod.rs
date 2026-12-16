@@ -23,6 +23,7 @@ pub(crate) mod properties;
 pub(crate) mod protection;
 pub(crate) mod sheet;
 pub(crate) mod table;
+pub(crate) mod threaded_comment;
 
 pub(crate) mod validation;
 pub(crate) mod workbook_properties;
@@ -89,11 +90,17 @@ pub(crate) const REL_COMMENTS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
 pub(crate) const REL_VML: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing";
+pub(crate) const REL_THREADED_COMMENTS: &str =
+    "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
+pub(crate) const REL_PERSON: &str =
+    "http://schemas.microsoft.com/office/2017/10/relationships/person";
 pub(crate) const CT_TABLE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
 pub(crate) const CT_COMMENTS: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml";
 pub(crate) const CT_VML: &str = "application/vnd.openxmlformats-officedocument.vmlDrawing";
+pub(crate) const CT_THREADED_COMMENTS: &str = "application/vnd.ms-excel.threadedcomments+xml";
+pub(crate) const CT_PERSON: &str = "application/vnd.ms-excel.person+xml";
 
 /// Child order of `CT_Worksheet` (ECMA-376 Part 1, 18.3.1.99).
 pub(crate) const WORKSHEET_ORDER: &[&[u8]] = &[

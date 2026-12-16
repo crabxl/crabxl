@@ -242,6 +242,7 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     ) -> Result<()> {
         use crabxl_core::features::{MacroPolicy, WorkbookFormat};
         if features.metadata.is_none()
+            && features.persons.is_none()
             && features.external_links.is_none()
             && features.format.is_none()
             && matches!(features.macros, MacroPolicy::Preserve)
@@ -292,6 +293,7 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         for (id, rel) in &relationships {
             let role = rel.kind.rsplit('/').next().unwrap_or("");
             if features.metadata.is_some() && crate::complex::metadata_relationship(&rel.kind)
+                || features.persons.is_some() && role == "person"
                 || features.external_links.is_some() && role == "externalLink"
                 || !matches!(features.macros, MacroPolicy::Preserve) && role == "vbaProject"
             {
@@ -657,10 +659,12 @@ impl<R: Read + Seek> WorkbookEditor<R> {
             } else {
                 false
             };
+            let threaded_changed = features.threaded_comments != source.threaded_comments;
             if !chart_parts_changed
                 && !printer_changed
                 && !tables_changed
                 && !comments_changed
+                && !threaded_changed
                 && !drawings_changed
                 && !pivots_changed
             {
@@ -697,6 +701,10 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                     removed_ids.insert(id.clone());
                     self.remove_feature_graph(name, &part, id, false, &mut save)?;
                 }
+            }
+            if threaded_changed && let Some((id, name)) = &sources.threaded_comments {
+                removed_ids.insert(id.clone());
+                self.remove_feature_graph(name, &part, id, false, &mut save)?;
             }
             if drawings_changed && let Some((id, name)) = &sources.drawing {
                 self.remove_feature_graph(name, &part, id, false, &mut save)?;
@@ -755,6 +763,11 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 },
                 comments: if comments_changed {
                     features.comments.clone()
+                } else {
+                    Vec::new()
+                },
+                threaded_comments: if threaded_changed {
+                    features.threaded_comments.clone()
                 } else {
                     Vec::new()
                 },

@@ -2,7 +2,7 @@
 use crate::xml::Scope;
 use crabxl_core::{
     Result,
-    features::{ExternalLink, VbaProject, WorkbookMetadata},
+    features::{ExternalLink, Person, VbaProject, WorkbookMetadata},
 };
 use quick_xml::events::Event;
 use std::io::{Read, Seek};
@@ -36,6 +36,34 @@ impl<R: Read + Seek> crate::WorkbookReader<R> {
             definition.child(name).map_or(0, |container| container.children.iter().filter(|child| matches!(child, crabxl_core::XmlContent::Element(element) if element.local_name() == "bk")).count())
         };
         Ok((count("cellMetadata"), count("valueMetadata")))
+    }
+    /// Excel 365 person directory from `xl/persons/person.xml` (empty if absent).
+    pub fn persons(&mut self) -> Result<Vec<Person>> {
+        let workbook = self.workbook_part.clone();
+        let rels_part = crate::package::relationship_part(&workbook);
+        if self.archive.index_for_name(&rels_part).is_none() {
+            return Ok(Vec::new());
+        }
+        let mut remaining = self.limits.max_metadata_bytes;
+        let relationships = crate::package::read_relationships(
+            &mut self.archive,
+            &rels_part,
+            self.limits,
+            &mut remaining,
+        )?;
+        let mut person_ids: Vec<&String> = relationships
+            .iter()
+            .filter(|(_, rel)| !rel.external && rel.kind.rsplit('/').next() == Some("person"))
+            .map(|(id, _)| id)
+            .collect();
+        person_ids.sort();
+        let Some(id) = person_ids.first() else {
+            return Ok(Vec::new());
+        };
+        let part = crate::package::resolve_part(&workbook, &relationships[*id].target)?;
+        let mut xml = self.part_stream(&part)?;
+        crate::features::threaded_comment::read_persons(&mut xml)
+            .map_err(|error| error.with_part(&part))
     }
     /// External links in workbook-reference order. Cached values are metadata, not recalculated values.
     pub fn external_links(&mut self) -> Result<Vec<ExternalLink>> {
@@ -326,6 +354,23 @@ pub(crate) fn build_output(
                 target: relative_target(workbook, &part),
             });
         }
+    }
+    if let Some(persons) = &features.persons
+        && !persons.is_empty()
+    {
+        let part = numbers.next_name(|n| &mut n.person_file, ("xl/persons/person", ".xml"));
+        let mut bytes = Vec::new();
+        crate::features::threaded_comment::write_persons(&mut bytes, persons)?;
+        output.parts.push(OutputPart {
+            name: part.clone(),
+            content_type: crate::features::CT_PERSON.into(),
+            bytes: bytes.into(),
+        });
+        output.relationships.push(OutputRelationship {
+            id: relationship_id("person"),
+            kind: crate::features::REL_PERSON.into(),
+            target: relative_target(workbook, &part),
+        });
     }
     if let MacroPolicy::Replace(project) = &features.macros {
         if project.data.is_empty() {
