@@ -1319,3 +1319,62 @@ fn rewriting_features_with_unmodeled_source_content_needs_consent() {
         String::from_utf8(parts(output.get_ref())["xl/worksheets/sheet1.xml"].clone()).unwrap();
     assert!(!xml.contains("futureFlag"));
 }
+
+#[test]
+fn preserves_safe_modern_alternate_content_in_workbook_and_worksheet() {
+    let mut data = parts(&source());
+    let wb_alt = concat!(
+        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        "<mc:Choice Requires=\"xcalcf\" xmlns:xcalcf=\"http://schemas.microsoft.com/office/spreadsheetml/2018/calcfeatures\">",
+        "<xcalcf:calcFeatures><xcalcf:feature name=\"microsoft.com:RD\"/></xcalcf:calcFeatures>",
+        "</mc:Choice></mc:AlternateContent>",
+    );
+    let ws_alt = concat!(
+        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\">",
+        "<mc:Choice Requires=\"x14\" xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\">",
+        "<x14:sparklineGroups/>",
+        "</mc:Choice></mc:AlternateContent>",
+    );
+    let wb = String::from_utf8(data["xl/workbook.xml"].clone())
+        .unwrap()
+        .replace("</workbook>", &format!("{wb_alt}</workbook>"));
+    let ws = String::from_utf8(data["xl/worksheets/sheet1.xml"].clone())
+        .unwrap()
+        .replace("</worksheet>", &format!("{ws_alt}</worksheet>"));
+    data.insert("xl/workbook.xml".into(), wb.into_bytes());
+    data.insert("xl/worksheets/sheet1.xml".into(), ws.into_bytes());
+
+    let mut editor = WorkbookEditor::new(Cursor::new(packed(&data))).unwrap();
+    editor
+        .upsert_value("Sheet", "C3".parse().unwrap(), Value::Integer(99))
+        .unwrap();
+    editor
+        .set_sheet_views("Sheet", crabxl_core::SheetViews::default())
+        .unwrap();
+    let (output, _) = editor
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    let out = parts(output.get_ref());
+    assert!(String::from_utf8_lossy(&out["xl/workbook.xml"]).contains("xcalcf:calcFeatures"));
+    assert!(
+        String::from_utf8_lossy(&out["xl/worksheets/sheet1.xml"]).contains("x14:sparklineGroups")
+    );
+
+    // An alternative wrapping a rewritten element (sheetViews) still rejects under default policy.
+    let mut bad = parts(&source());
+    let ws_bad = String::from_utf8(bad["xl/worksheets/sheet1.xml"].clone())
+        .unwrap()
+        .replace(
+            "</worksheet>",
+            "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Fallback><sheetViews/></mc:Fallback></mc:AlternateContent></worksheet>",
+        );
+    bad.insert("xl/worksheets/sheet1.xml".into(), ws_bad.into_bytes());
+    let mut editor = WorkbookEditor::new(Cursor::new(packed(&bad))).unwrap();
+    editor
+        .set_sheet_views("Sheet", crabxl_core::SheetViews::default())
+        .unwrap();
+    let err = editor
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Unsupported);
+}

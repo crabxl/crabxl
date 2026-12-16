@@ -353,7 +353,10 @@ impl WorksheetWriter<'_> {
             })),
             ..Default::default()
         };
-        let views = crabxl_core::SheetViews { views: vec![view] };
+        let views = crabxl_core::SheetViews {
+            views: vec![view],
+            ext_list: None,
+        };
         self.writer
             .inner
             .set_interleaved_header(self.id, Some(&views), None)
@@ -400,6 +403,7 @@ impl WorksheetWriter<'_> {
                 ranges: format.ranges.iter().map(|range| range.0).collect(),
                 pivot: None,
                 rules: vec![rule],
+                ext_list: None,
             });
         Ok(())
     }

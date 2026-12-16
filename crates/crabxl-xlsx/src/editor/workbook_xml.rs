@@ -45,56 +45,50 @@ pub(super) fn preserve_absolute_path<R: std::io::BufRead>(
     scope: Scope,
     mut preserve: impl FnMut(Event<'_>) -> Result<()>,
 ) -> Result<bool> {
-    // Only Excel's absolute-path alternative is rewritten. Any other block
-    // is removed whole when the data-loss policy allows it.
+    // Preserve top-level workbook mc:AlternateContent blocks (such as
+    // x15ac:absPath or modern Excel feature blocks) when they do not wrap
+    // SpreadsheetML elements that workbook rewrites inspect or replace.
     let outer = depth;
-    let drop_rest = |xml: &mut XmlStream<R>, done: bool| -> Result<bool> {
-        let mut done = done;
-        while !done {
-            let frame = xml.next()?;
-            done = match &frame.event {
-                Event::End(e) => {
-                    frame.depth + 1 == outer && e.local_name().as_ref() == "AlternateContent"
-                }
-                Event::Eof => return Err(invalid("Unexpected end of alternative content")),
-                _ => false,
-            };
-        }
-        Ok(false)
-    };
-    if depth != 2 || scope != Scope::MarkupCompatibility {
-        return drop_rest(xml, false);
-    }
-    for (depth, scope, name, start) in [
-        (3, Scope::MarkupCompatibility, "Choice", true),
-        (4, Scope::ExcelAbsolutePath, "absPath", true),
-        (3, Scope::ExcelAbsolutePath, "absPath", false),
-        (2, Scope::MarkupCompatibility, "Choice", false),
-        (1, Scope::MarkupCompatibility, "AlternateContent", false),
-    ] {
-        loop {
-            let frame = xml.next()?;
-            let matches = match &frame.event {
-                Event::Text(text)
-                    if text.as_ref().as_bytes().iter().all(u8::is_ascii_whitespace) =>
-                {
-                    preserve(frame.event)?;
-                    continue;
-                }
-                Event::Start(e) => start && e.local_name().as_ref() == name,
-                Event::End(e) => !start && e.local_name().as_ref() == name,
-                _ => false,
-            };
-            if !matches || frame.depth != depth || frame.scope != scope {
-                let done = matches!(&frame.event, Event::End(e)
-                    if frame.depth + 1 == outer && e.local_name().as_ref() == "AlternateContent");
-                return drop_rest(xml, done);
+    let mut keep = depth == 2 && scope == Scope::MarkupCompatibility;
+    loop {
+        let frame = xml.next()?;
+        let finished = match &frame.event {
+            Event::End(e) => {
+                frame.depth + 1 == outer && e.local_name().as_ref() == "AlternateContent"
             }
+            Event::Eof => return Err(invalid("Unexpected end of alternative content")),
+            _ => false,
+        };
+        if keep
+            && frame.scope == Scope::Spreadsheet
+            && matches!(
+                &frame.event,
+                Event::Start(e) if matches!(
+                    e.local_name().as_ref().as_bytes(),
+                    b"workbookPr"
+                        | b"workbookProtection"
+                        | b"bookViews"
+                        | b"workbookView"
+                        | b"sheets"
+                        | b"sheet"
+                        | b"externalReferences"
+                        | b"definedNames"
+                        | b"definedName"
+                        | b"calcPr"
+                        | b"pivotCaches"
+                        | b"pivotCache"
+                )
+            )
+        {
+            keep = false;
+        }
+        if keep {
             preserve(frame.event)?;
-            break;
+        }
+        if finished {
+            return Ok(keep);
         }
     }
-    Ok(true)
 }
 pub(super) fn patch_workbook<R: Read + Seek, W: Write>(
     input: zip::read::ZipFile<'_, R>,

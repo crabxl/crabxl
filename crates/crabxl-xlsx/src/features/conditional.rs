@@ -87,25 +87,31 @@ fn read_cfvo<B: BufRead>(
         }
         Ok(())
     })?;
-    skip_empty(xml, depth)?;
-    Ok(v)
-}
-/// Consume to the matching End; any child element is unsupported.
-fn skip_empty<B: BufRead>(xml: &mut XmlStream<B>, depth: usize) -> Result<()> {
     loop {
         let frame = xml.next()?;
+        let (d, scope) = (frame.depth, frame.scope);
         match frame.event {
-            Event::End(_) if frame.depth + 1 == depth => return Ok(()),
-            Event::Start(_) => {
-                let depth = frame.depth;
-                crate::style_codec::skip(xml, depth)?;
+            Event::End(_) if d + 1 == depth => return Ok(v),
+            Event::Start(e) => {
+                if scope == Scope::Spreadsheet
+                    && e.local_name().as_ref().as_bytes() == b"extLst"
+                    && v.ext_list.is_none()
+                {
+                    let e = e.into_owned();
+                    v.ext_list = Some(super::read_raw(xml, &e, d)?);
+                } else {
+                    crate::loss::note("an unknown conditional-format element");
+                    skip(xml, d)?;
+                }
             }
             Event::Eof => return Err(super::invalid("Incomplete XML element")),
+            Event::Text(t) if !t.as_ref().as_bytes().iter().all(u8::is_ascii_whitespace) => {
+                return Err(super::invalid("Unexpected text"));
+            }
             _ => {}
         }
     }
 }
-
 /// Which child of the container is being read.
 enum Child {
     Cfvo(BytesStart<'static>, usize),
@@ -295,12 +301,23 @@ pub(crate) fn read<B: BufRead>(
         match frame.event {
             Event::End(_) if d + 1 == depth => return Ok(cf),
             Event::Start(e) => {
-                if scope != Scope::Spreadsheet || e.local_name().as_ref().as_bytes() != b"cfRule" {
-                    crate::style_codec::skip(xml, d)?;
-                    continue;
+                if scope == Scope::Spreadsheet {
+                    match e.local_name().as_ref().as_bytes() {
+                        b"cfRule" => {
+                            let e = e.into_owned();
+                            cf.rules.push(read_rule(xml, &e, d)?);
+                            continue;
+                        }
+                        b"extLst" if cf.ext_list.is_none() => {
+                            let e = e.into_owned();
+                            cf.ext_list = Some(super::read_raw(xml, &e, d)?);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
-                let e = e.into_owned();
-                cf.rules.push(read_rule(xml, &e, d)?);
+                crate::loss::note("an unknown conditional-format element");
+                crate::style_codec::skip(xml, d)?;
             }
             Event::Eof => return Err(super::invalid("Incomplete XML element")),
             Event::Text(t) if !t.as_ref().as_bytes().iter().all(u8::is_ascii_whitespace) => {
@@ -321,7 +338,13 @@ fn write_cfvo(out: &mut impl Write, v: &CfValueObject, uri: Option<&str>) -> io:
         write_attribute(out, "val", val)?;
     }
     flag(out, "gte", v.gte)?;
-    out.write_all(b"/>")
+    if let Some(raw) = &v.ext_list {
+        out.write_all(b">")?;
+        out.write_all(raw.as_bytes())?;
+        out.write_all(b"</cfvo>")
+    } else {
+        out.write_all(b"/>")
+    }
 }
 fn write_cfvos(out: &mut impl Write, v: &[CfValueObject], uri: Option<&str>) -> io::Result<()> {
     v.iter().try_for_each(|c| write_cfvo(out, c, uri))
@@ -425,6 +448,9 @@ pub(crate) fn write(
         out.write_all(b">")?;
         for r in &cf.rules {
             write_rule(out, r, uri)?;
+        }
+        if let Some(raw) = &cf.ext_list {
+            out.write_all(raw.as_bytes())?;
         }
         out.write_all(b"</conditionalFormatting>")?;
     }
@@ -557,6 +583,36 @@ mod ext_tests {
             .as_deref()
             .unwrap();
         assert!(raw.contains("x14:id"));
+        let xml = crate::feature_xml::sheet_features_to_xml(&features).unwrap();
+        let back = crate::feature_xml::sheet_features_from_xml(&xml.worksheet, &[]).unwrap();
+        assert_eq!(back, features);
+    }
+    #[test]
+    fn keeps_container_and_cfvo_extension_lists() {
+        let source = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><conditionalFormatting sqref="A1:A9"><cfRule type="dataBar" priority="1"><dataBar><cfvo type="min"><extLst><ext uri="{1}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:cfvo/></ext></extLst></cfvo><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule><extLst><ext uri="{2}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:cf/></ext></extLst></conditionalFormatting></worksheet>"#;
+        let (features, lossy) = crate::loss::track(|| {
+            crate::feature_xml::sheet_features_from_xml(source.as_bytes(), &[])
+        })
+        .unwrap();
+        assert!(lossy.is_none(), "unexpected loss note: {lossy:?}");
+        assert!(
+            features.conditional_formats[0]
+                .ext_list
+                .as_deref()
+                .unwrap()
+                .contains("x14:cf")
+        );
+        assert!(
+            features.conditional_formats[0].rules[0]
+                .data_bar
+                .as_ref()
+                .unwrap()
+                .cfvos[0]
+                .ext_list
+                .as_deref()
+                .unwrap()
+                .contains("x14:cfvo")
+        );
         let xml = crate::feature_xml::sheet_features_to_xml(&features).unwrap();
         let back = crate::feature_xml::sheet_features_from_xml(&xml.worksheet, &[]).unwrap();
         assert_eq!(back, features);

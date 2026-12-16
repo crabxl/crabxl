@@ -123,11 +123,14 @@ pub struct CfValueObject {
     pub value: Option<Box<str>>,
     /// Greater-than-or-equal flag.
     pub gte: Option<bool>,
+    /// Raw `<extLst>` of the value object, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl CfValueObject {
     /// Approximate owned heap bytes.
     pub fn heap_bytes(&self) -> usize {
         self.value.as_ref().map_or(0, |v| v.len())
+            + self.ext_list.as_ref().map_or(0, |raw| raw.len())
     }
 }
 
@@ -236,6 +239,8 @@ pub struct ConditionalFormatting {
     pub pivot: Option<bool>,
     /// Rules in document order.
     pub rules: Vec<ConditionalRule>,
+    /// Raw `<extLst>` of the block, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl ConditionalFormatting {
     /// Approximate owned heap bytes.
@@ -247,5 +252,6 @@ impl ConditionalFormatting {
                 .iter()
                 .map(ConditionalRule::heap_bytes)
                 .sum::<usize>()
+            + self.ext_list.as_ref().map_or(0, |raw| raw.len())
     }
 }

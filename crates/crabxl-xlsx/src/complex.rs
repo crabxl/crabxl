@@ -211,10 +211,15 @@ pub(crate) fn metadata_relationship(kind: &str) -> bool {
                 | "rdRichValue"
                 | "rdRichValueStructure"
                 | "rdRichValueTypes"
+                | "rdRichValueWebImage"
+                | "rdSupportingPropertyBag"
+                | "rdSupportingPropertyBagStructure"
+                | "rdArray"
                 | "richValueRel"
                 | "richValue"
                 | "richValueStructure"
                 | "richValueTypes"
+                | "FeaturePropertyBag"
                 | "connections"
         )
     )

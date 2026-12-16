@@ -482,21 +482,14 @@ pub(super) fn patch_worksheet<R: Read + Seek, W: Write>(
 
         if matches!(&frame.event,Event::Start(e) if e.local_name().as_ref().as_bytes()==b"AlternateContent")
         {
-            if !copying
-                && !in_data
-                && frame.depth >= 2
-                && frame.scope == Scope::MarkupCompatibility
-                && model.is_none_or(|model| !model.has_structural_edits())
-                && views.is_none()
-                && printing.is_none()
-                && features.is_none()
-                && hyperlinks.is_none()
+            if !copying && !in_data && frame.depth >= 2 && frame.scope == Scope::MarkupCompatibility
             {
                 let alternative_depth = frame.depth;
-                // Buffer the block: an alternative holding cell data cannot be
-                // reached by the edit, so it is removed when the policy allows.
+                let structural = model.is_some_and(|model| model.has_structural_edits());
+                // Buffer the block: keep it verbatim unless it wraps
+                // SpreadsheetML elements that this rewrite is mutating.
                 let mut events = vec![frame.event.into_owned()];
-                let mut keep = true;
+                let mut conflict: Option<&'static str> = None;
                 loop {
                     let nested = xml.next()?;
                     if matches!(nested.event, Event::Eof) {
@@ -504,22 +497,63 @@ pub(super) fn patch_worksheet<R: Read + Seek, W: Write>(
                     }
                     let finished = matches!(nested.event, Event::End(_))
                         && nested.depth + 1 == alternative_depth;
-                    if nested.scope == Scope::Spreadsheet
-                        && matches!(&nested.event, Event::Start(start) if matches!(start.local_name().as_ref().as_bytes(), b"sheetData" | b"row" | b"c" | b"f"))
+                    if conflict.is_none()
+                        && nested.scope == Scope::Spreadsheet
+                        && let Event::Start(start) = &nested.event
                     {
-                        keep = false;
+                        let name = start.local_name();
+                        let name = name.as_ref().as_bytes();
+                        if matches!(name, b"sheetData" | b"row" | b"c" | b"f") {
+                            conflict = Some("an mc:AlternateContent block with cell data");
+                        } else if (views.is_some()
+                            && matches!(
+                                name,
+                                b"sheetViews" | b"sheetView" | b"pane" | b"selection"
+                            ))
+                            || (printing.is_some()
+                                && matches!(
+                                    name,
+                                    b"sheetPr"
+                                        | b"printOptions"
+                                        | b"pageMargins"
+                                        | b"pageSetup"
+                                        | b"rowBreaks"
+                                        | b"colBreaks"
+                                ))
+                            || (features.is_some() && crate::features::sheet::owns(name))
+                            || (hyperlinks.is_some()
+                                && matches!(name, b"hyperlinks" | b"hyperlink"))
+                            || (structural
+                                && matches!(
+                                    name,
+                                    b"dimension"
+                                        | b"cols"
+                                        | b"mergeCells"
+                                        | b"autoFilter"
+                                        | b"sortState"
+                                        | b"conditionalFormatting"
+                                        | b"dataValidations"
+                                        | b"hyperlinks"
+                                        | b"tableParts"
+                                        | b"pivotTableParts"
+                                        | b"drawing"
+                                        | b"legacyDrawing"
+                                ))
+                        {
+                            conflict =
+                                Some("an mc:AlternateContent block in a rewritten worksheet");
+                        }
                     }
-                    if keep {
+                    if conflict.is_none() {
                         events.push(nested.event.into_owned());
                     }
                     if finished {
                         break;
                     }
                 }
-                if !keep {
-                    crate::loss::remove("an mc:AlternateContent block with cell data")?;
-                }
-                if keep {
+                if let Some(reason) = conflict {
+                    crate::loss::remove(reason)?;
+                } else {
                     for event in events {
                         writer.write_event(event).map_err(|cause| {
                             io_error("Cannot preserve worksheet alternative", cause)

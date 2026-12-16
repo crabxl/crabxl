@@ -107,6 +107,7 @@ fn read_table<B: BufRead>(
             b"tableStyleInfo" if t.table_style_info.is_none() => {
                 t.table_style_info = Some(read_style_info(xml, e, d)?)
             }
+            b"extLst" if t.ext_list.is_none() => t.ext_list = Some(super::read_raw(xml, e, d)?),
             _ => return Err(unknown_element()),
         }
         Ok(())
@@ -183,6 +184,7 @@ fn read_column<B: BufRead>(
             b"xmlColumnPr" if c.xml_column_pr.is_none() => {
                 c.xml_column_pr = Some(read_xml_pr(xml, e, d)?)
             }
+            b"extLst" if c.ext_list.is_none() => c.ext_list = Some(super::read_raw(xml, e, d)?),
             _ => return Err(unknown_element()),
         }
         Ok(())
@@ -357,6 +359,7 @@ pub(crate) fn write_part(out: &mut impl Write, t: &Table, id: u32) -> io::Result
         if c.calculated_column_formula.is_none()
             && c.totals_row_formula.is_none()
             && c.xml_column_pr.is_none()
+            && c.ext_list.is_none()
         {
             out.write_all(b"/>")?;
             continue;
@@ -376,6 +379,9 @@ pub(crate) fn write_part(out: &mut impl Write, t: &Table, id: u32) -> io::Result
             write_attribute(out, "xmlDataType", &p.xml_data_type)?;
             out.write_all(b"/>")?;
         }
+        if let Some(raw) = &c.ext_list {
+            out.write_all(raw.as_bytes())?;
+        }
         out.write_all(b"</tableColumn>")?;
     }
     out.write_all(b"</tableColumns>")?;
@@ -387,6 +393,9 @@ pub(crate) fn write_part(out: &mut impl Write, t: &Table, id: u32) -> io::Result
         put_bool(out, "showRowStripes", s.show_row_stripes)?;
         put_bool(out, "showColumnStripes", s.show_column_stripes)?;
         out.write_all(b"/>")?;
+    }
+    if let Some(raw) = &t.ext_list {
+        out.write_all(raw.as_bytes())?;
     }
     out.write_all(b"</table>")
 }
@@ -518,5 +527,29 @@ mod tests {
         invalid(
             "<root xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>".into(),
         );
+    }
+
+    #[test]
+    fn preserves_table_and_column_ext_list() {
+        let col_ext = r#"<extLst><ext uri="{00000000-0000-0000-0000-000000000001}" xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3"><xr3:dataField/></ext></extLst>"#;
+        let tbl_ext = r#"<extLst><ext uri="{00000000-0000-0000-0000-000000000002}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:table/></ext></extLst>"#;
+        let src = OPENPYXL
+            .replace(
+                r#"<tableColumn id="1" name="A"/>"#,
+                &format!(r#"<tableColumn id="1" name="A">{col_ext}</tableColumn>"#),
+            )
+            .replace("</table>", &format!("{tbl_ext}</table>"));
+        let (table, lossy) = crate::loss::track(|| parse(&src)).unwrap();
+        assert!(lossy.is_none(), "unexpected loss note: {lossy:?}");
+        assert!(table.ext_list.as_deref().unwrap().contains("x14:table"));
+        assert!(
+            table.table_columns[0]
+                .ext_list
+                .as_deref()
+                .unwrap()
+                .contains("xr3:dataField")
+        );
+        let roundtripped = roundtrip(&src);
+        assert_eq!(roundtripped, table);
     }
 }

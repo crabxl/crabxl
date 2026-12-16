@@ -187,6 +187,8 @@ pub struct SheetView {
     pub pane: Option<Box<Pane>>,
     /// Source-ordered selections.
     pub selections: Vec<Selection>,
+    /// Raw `<extLst>` of the view, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl Default for SheetView {
     fn default() -> Self {
@@ -213,6 +215,7 @@ impl Default for SheetView {
             workbook_view_id: 0,
             pane: None,
             selections: vec![Selection::default()],
+            ext_list: None,
         }
     }
 }
@@ -230,6 +233,7 @@ impl SheetView {
                 .iter()
                 .map(Selection::heap_bytes)
                 .sum::<usize>()
+            + self.ext_list.as_ref().map_or(0, |raw| raw.len())
     }
     /// Freeze before an address; A1/None clears the pane while retaining selections,
     /// matching public assignment behavior. Existing selection payloads are moved.
@@ -302,11 +306,14 @@ impl SheetView {
 pub struct SheetViews {
     /// View records, including caller-explicit empty lists.
     pub views: Vec<SheetView>,
+    /// Raw `<extLst>` of `<sheetViews>`, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl Default for SheetViews {
     fn default() -> Self {
         Self {
             views: vec![SheetView::default()],
+            ext_list: None,
         }
     }
 }
@@ -316,6 +323,7 @@ impl SheetViews {
         size_of::<Self>()
             + self.views.capacity() * size_of::<SheetView>()
             + self.views.iter().map(SheetView::heap_bytes).sum::<usize>()
+            + self.ext_list.as_ref().map_or(0, |raw| raw.len())
     }
     /// Validate known model invariants without changing source properties.
     pub fn validate(&self) -> Result<()> {

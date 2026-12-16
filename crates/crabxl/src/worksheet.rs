@@ -717,6 +717,7 @@ impl<'a> Worksheet<'a> {
                 ranges: format.ranges.iter().map(|range| range.0).collect(),
                 pivot: None,
                 rules: vec![rule],
+                ext_list: None,
             });
         self.book.engine.set_sheet_features(self.id, features)
     }

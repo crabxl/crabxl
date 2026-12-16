@@ -1305,7 +1305,7 @@ fn active_selection_is_lazy_repeatable_and_rejects_affected_metadata_before_muta
             );
         } else if mode == "alternative" {
             let xml = String::from_utf8(input.remove("xl/workbook.xml").unwrap()).unwrap();
-            input.insert("xl/workbook.xml".into(), xml.replace("</workbook>", "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Fallback/></mc:AlternateContent></workbook>").into_bytes());
+            input.insert("xl/workbook.xml".into(), xml.replace("</workbook>", "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Fallback><bookViews><workbookView activeTab=\"0\"/></bookViews></mc:Fallback></mc:AlternateContent></workbook>").into_bytes());
         }
         let mut workbook =
             LoadedWorkbook::with_options(Cursor::new(package(input)), options).unwrap();

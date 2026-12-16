@@ -95,6 +95,10 @@ pub(crate) fn read_auto_filter<B: BufRead>(
             filter.sort_state = Some(read_sort_state(xml, e, d)?);
             Ok(())
         }
+        b"extLst" if filter.ext_list.is_none() => {
+            filter.ext_list = Some(super::read_raw(xml, e, d)?);
+            Ok(())
+        }
         _ => Err(unknown_element()),
     })?;
     Ok(filter)
@@ -139,6 +143,9 @@ fn read_filter_column<B: BufRead>(
             }
             b"iconFilter" if column.icon_filter.is_none() => {
                 column.icon_filter = Some(read_icon(xml, e, d)?)
+            }
+            b"extLst" if column.ext_list.is_none() => {
+                column.ext_list = Some(super::read_raw(xml, e, d)?)
             }
             _ => return Err(unknown_element()),
         }
@@ -392,6 +399,10 @@ pub(crate) fn read_sort_state<B: BufRead>(
             sort.sort_condition.push(cond);
             leaf(xml, d)
         }
+        b"extLst" if sort.ext_list.is_none() => {
+            sort.ext_list = Some(super::read_raw(xml, e, d)?);
+            Ok(())
+        }
         _ => Err(unknown_element()),
     })?;
     Ok(sort)
@@ -450,6 +461,9 @@ pub(crate) fn write_auto_filter(
     }
     if let Some(sort) = &filter.sort_state {
         write_sort_state(out, sort, uri)?;
+    }
+    if let Some(raw) = &filter.ext_list {
+        out.write_all(raw.as_bytes())?;
     }
     out.write_all(b"</autoFilter>")
 }
@@ -540,6 +554,9 @@ fn write_filter_column(
         put_num(out, "iconId", icon.icon_id)?;
         out.write_all(b"/>")?;
     }
+    if let Some(raw) = &column.ext_list {
+        out.write_all(raw.as_bytes())?;
+    }
     out.write_all(b"</filterColumn>")
 }
 
@@ -553,7 +570,7 @@ pub(crate) fn write_sort_state(
     put_bool(out, "caseSensitive", sort.case_sensitive)?;
     put_str(out, "sortMethod", sort.sort_method.map(SortMethod::as_xml))?;
     write_attribute(out, "ref", &sort.ref_range)?;
-    if sort.sort_condition.is_empty() {
+    if sort.sort_condition.is_empty() && sort.ext_list.is_none() {
         return out.write_all(b"/>");
     }
     out.write_all(b">")?;
@@ -567,6 +584,9 @@ pub(crate) fn write_sort_state(
         put_str(out, "iconSet", cond.icon_set.map(FilterIconSet::as_xml))?;
         put_num(out, "iconId", cond.icon_id)?;
         out.write_all(b"/>")?;
+    }
+    if let Some(raw) = &sort.ext_list {
+        out.write_all(raw.as_bytes())?;
     }
     out.write_all(b"</sortState>")
 }
@@ -806,5 +826,42 @@ mod tests {
             ..FilterColumn::default()
         });
         assert!(write_auto_filter(&mut Vec::new(), &f, None).is_err());
+    }
+
+    #[test]
+    fn preserves_ext_lists() {
+        let src = format!(
+            r#"<autoFilter xmlns="{NS}" ref="A1:C5"><filterColumn colId="0"><filters><filter val="a"/></filters><extLst><ext uri="{{1}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:iconFilter/></ext></extLst></filterColumn><sortState ref="A2:C5"><sortCondition ref="A2:A5"/><extLst><ext uri="{{2}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sortCondition/></ext></extLst></sortState><extLst><ext uri="{{3}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:autoFilter/></ext></extLst></autoFilter>"#
+        );
+        let (filter, lossy) = crate::loss::track(|| parse_filter(&src)).unwrap();
+        assert!(lossy.is_none(), "unexpected loss note: {lossy:?}");
+        assert!(
+            filter
+                .ext_list
+                .as_deref()
+                .unwrap()
+                .contains("x14:autoFilter")
+        );
+        assert!(
+            filter.filter_column[0]
+                .ext_list
+                .as_deref()
+                .unwrap()
+                .contains("x14:iconFilter")
+        );
+        assert!(
+            filter
+                .sort_state
+                .as_ref()
+                .unwrap()
+                .ext_list
+                .as_deref()
+                .unwrap()
+                .contains("x14:sortCondition")
+        );
+        let mut out = Vec::new();
+        write_auto_filter(&mut out, &filter, Some(NS)).unwrap();
+        let again = parse_filter(std::str::from_utf8(&out).unwrap()).unwrap();
+        assert_eq!(filter, again);
     }
 }

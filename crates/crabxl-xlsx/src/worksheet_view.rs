@@ -104,7 +104,13 @@ pub(crate) fn write_views(
             }
             output.write_all(b"/>")?;
         }
+        if let Some(raw) = &view.ext_list {
+            output.write_all(raw.as_bytes())?;
+        }
         output.write_all(b"</sheetView>")?;
+    }
+    if let Some(raw) = &views.ext_list {
+        output.write_all(raw.as_bytes())?;
     }
     output.write_all(b"</sheetViews>")
 }
@@ -144,7 +150,10 @@ pub(crate) fn read_header<B: BufRead>(
     read_header_inner(xml, maximum).map_err(|error| error.with_part(part))
 }
 fn read_header_inner<B: BufRead>(xml: &mut XmlStream<B>, maximum: usize) -> Result<SheetViews> {
-    let mut views = SheetViews { views: Vec::new() };
+    let mut views = SheetViews {
+        views: Vec::new(),
+        ext_list: None,
+    };
     let mut current: Option<SheetView> = None;
     let mut in_views = false;
     let mut selections_seen = false;
@@ -337,6 +346,23 @@ fn read_header_inner<B: BufRead>(xml: &mut XmlStream<B>, maximum: usize) -> Resu
                             })?;
                         }
                         view.selections.push(selection);
+                    }
+                    (4, b"extLst") => {
+                        let depth = frame.depth;
+                        let view = current
+                            .as_mut()
+                            .ok_or_else(|| invalid("Extension list outside worksheet view"))?;
+                        if view.ext_list.is_none() {
+                            let start = e.into_owned();
+                            view.ext_list = Some(crate::features::read_raw(xml, &start, depth)?);
+                        } else {
+                            unknown = Some(depth);
+                        }
+                    }
+                    (3, b"extLst") if views.ext_list.is_none() => {
+                        let depth = frame.depth;
+                        let start = e.into_owned();
+                        views.ext_list = Some(crate::features::read_raw(xml, &start, depth)?);
                     }
                     _ => unknown = Some(frame.depth),
                 }

@@ -150,6 +150,8 @@ pub struct TableColumn {
     pub totals_row_formula: Option<TableFormula>,
     /// XML column properties.
     pub xml_column_pr: Option<XmlColumnProps>,
+    /// Raw `<extLst>` of the column, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl TableColumn {
     /// Approximate owned heap bytes.
@@ -169,6 +171,7 @@ impl TableColumn {
                 .xml_column_pr
                 .as_ref()
                 .map_or(0, XmlColumnProps::heap_bytes)
+            + opt_text(&self.ext_list)
     }
 }
 
@@ -227,6 +230,8 @@ pub struct Table {
     pub table_columns: Vec<TableColumn>,
     /// Style options.
     pub table_style_info: Option<TableStyleInfo>,
+    /// Raw `<extLst>` of the table, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl Table {
     /// Approximate owned heap bytes.
@@ -250,6 +255,7 @@ impl Table {
                 .table_style_info
                 .as_ref()
                 .map_or(0, TableStyleInfo::heap_bytes)
+            + opt_text(&self.ext_list)
     }
 
     /// Column names in order.

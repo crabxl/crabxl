@@ -280,6 +280,8 @@ pub struct SortState {
     pub ref_range: Box<str>,
     /// Sort conditions.
     pub sort_condition: Vec<SortCondition>,
+    /// Raw `<extLst>` of the sort state, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl SortState {
     /// Approximate owned heap bytes.
@@ -291,6 +293,7 @@ impl SortState {
                 .iter()
                 .map(SortCondition::heap_bytes)
                 .sum::<usize>()
+            + opt_text(&self.ext_list)
     }
 }
 
@@ -474,6 +477,8 @@ pub struct FilterColumn {
     pub color_filter: Option<ColorFilter>,
     /// Icon filter.
     pub icon_filter: Option<IconFilter>,
+    /// Raw `<extLst>` of the filter column, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl FilterColumn {
     /// Approximate owned heap bytes.
@@ -487,6 +492,7 @@ impl FilterColumn {
                 .dynamic_filter
                 .as_ref()
                 .map_or(0, DynamicFilter::heap_bytes)
+            + opt_text(&self.ext_list)
     }
 }
 
@@ -499,6 +505,8 @@ pub struct AutoFilter {
     pub filter_column: Vec<FilterColumn>,
     /// Sort state.
     pub sort_state: Option<SortState>,
+    /// Raw `<extLst>` of the auto filter, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
 }
 impl AutoFilter {
     /// Approximate owned heap bytes.
@@ -511,5 +519,6 @@ impl AutoFilter {
                 .map(FilterColumn::heap_bytes)
                 .sum::<usize>()
             + self.sort_state.as_ref().map_or(0, SortState::heap_bytes)
+            + opt_text(&self.ext_list)
     }
 }

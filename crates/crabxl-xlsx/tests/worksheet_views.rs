@@ -117,12 +117,16 @@ fn explicit_views_round_trip_multiple_panes_and_source_literals() {
 fn missing_empty_and_empty_selections_use_reference_load_defaults() {
     for views in [
         None,
-        Some(SheetViews { views: Vec::new() }),
+        Some(SheetViews {
+            views: Vec::new(),
+            ext_list: None,
+        }),
         Some(SheetViews {
             views: vec![SheetView {
                 selections: Vec::new(),
                 ..SheetView::default()
             }],
+            ext_list: None,
         }),
     ] {
         let mut reader = WorkbookReader::new(Cursor::new(fixture(views.as_ref()))).unwrap();
@@ -352,4 +356,37 @@ fn pure_view_edits_retain_chain_even_under_value_rejection_policy() {
     assert_eq!(part(&saved, "xl/calcChain.xml"), chain);
     assert_eq!(part(&saved, "xl/_rels/workbook.xml.rels"), rels);
     assert_eq!(part(&saved, "[Content_Types].xml"), types);
+}
+
+#[test]
+fn sheet_view_and_views_ext_lists_survive_freeze_edits() {
+    let bytes = fixture(None);
+    let sheet_xml = part(&bytes, "xl/worksheets/sheet1.xml").replace(
+        "<sheetData>",
+        r#"<sheetViews><sheetView tabSelected="1" workbookViewId="0"><selection activeCell="A1" sqref="A1"/><extLst><ext uri="{1}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:viewProp/></ext></extLst></sheetView><extLst><ext uri="{2}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:viewsProp/></ext></extLst></sheetViews><sheetData>"#,
+    );
+    let bytes = replace_part(&bytes, "xl/worksheets/sheet1.xml", &sheet_xml);
+    let mut editor = WorkbookEditor::new(Cursor::new(&bytes)).unwrap();
+    let mut views = editor.sheet_views("Sheet").unwrap();
+    assert!(views.ext_list.as_deref().unwrap().contains("x14:viewsProp"));
+    assert!(
+        views.views[0]
+            .ext_list
+            .as_deref()
+            .unwrap()
+            .contains("x14:viewProp")
+    );
+    views.views[0]
+        .freeze_at(Some("B2".parse().unwrap()))
+        .unwrap();
+    editor.set_sheet_views("Sheet", views.clone()).unwrap();
+    let (saved, _) = editor
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    let saved = saved.into_inner();
+    let mut reader = WorkbookReader::new(Cursor::new(&saved)).unwrap();
+    let reread = reader.sheet_views("Sheet").unwrap();
+    assert_eq!(reread.ext_list, views.ext_list);
+    assert_eq!(reread.views[0].ext_list, views.views[0].ext_list);
+    assert_eq!(reread.views[0].pane, views.views[0].pane);
 }
