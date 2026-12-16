@@ -430,6 +430,88 @@ impl Workbook {
     pub fn set_persons(&mut self, persons: Vec<crate::features::Person>) -> Result<()> {
         self.engine.set_persons(persons)
     }
+    /// Ordered external links referenced by this workbook.
+    pub fn external_links(&mut self) -> Result<Vec<crate::features::ExternalLink>> {
+        Ok(self.engine.external_links()?.to_vec())
+    }
+    /// Replace external links in workbook-reference order.
+    pub fn set_external_links(&mut self, links: Vec<crate::features::ExternalLink>) -> Result<()> {
+        self.engine.set_external_links(links)
+    }
+    /// Remove all external link parts from this workbook.
+    pub fn remove_external_links(&mut self) -> Result<()> {
+        self.engine.remove_external_links()
+    }
+    /// XLSX-family format declared by the source package.
+    pub fn workbook_format(&self) -> crate::features::WorkbookFormat {
+        self.engine.source_workbook_format()
+    }
+    /// Set the XLSX-family format (`xlsx`, `xlsm`, `xltx`, `xltm`) for the next save.
+    pub fn set_workbook_format(&mut self, format: crate::features::WorkbookFormat) -> Result<()> {
+        self.engine.set_workbook_format(format)
+    }
+    /// The VBA macro project part (`xl/vbaProject.bin`), if present.
+    pub fn vba_project(&mut self) -> Result<Option<crate::features::VbaProject>> {
+        self.engine.vba_project()
+    }
+    /// Control whether VBA macros are preserved, removed, or replaced on save.
+    pub fn set_macro_policy(&mut self, policy: crate::features::MacroPolicy) -> Result<()> {
+        self.engine.set_macro_policy(policy)
+    }
+    /// Workbook-level metadata parts (such as dynamic-array or rich-data metadata).
+    pub fn workbook_metadata(&mut self) -> Result<Vec<crate::features::WorkbookMetadata>> {
+        Ok(self.engine.workbook_metadata()?.to_vec())
+    }
+    /// Replace workbook-level metadata parts.
+    pub fn set_workbook_metadata(
+        &mut self,
+        metadata: Vec<crate::features::WorkbookMetadata>,
+    ) -> Result<()> {
+        self.engine.set_workbook_metadata(metadata)
+    }
+    /// Workbook protection settings (`<workbookProtection>`), if present.
+    pub fn protection(&mut self) -> Result<Option<crate::features::WorkbookProtection>> {
+        Ok(self.engine.workbook_features()?.protection.clone())
+    }
+    /// Protect workbook structure with an optional password.
+    pub fn protect(&mut self, password: Option<&str>) -> Result<()> {
+        let mut protection = crate::features::WorkbookProtection {
+            lock_structure: Some(true),
+            ..Default::default()
+        };
+        if let Some(password) = password {
+            protection.set_workbook_password(password);
+        }
+        self.set_protection(Some(protection))
+    }
+    /// Replace or clear workbook protection settings.
+    pub fn set_protection(
+        &mut self,
+        protection: Option<crate::features::WorkbookProtection>,
+    ) -> Result<()> {
+        let mut features = self.engine.workbook_features()?.clone();
+        features.protection = protection;
+        self.engine.set_workbook_features(features)
+    }
+    /// Remove workbook protection.
+    pub fn unprotect(&mut self) -> Result<()> {
+        self.set_protection(None)
+    }
+    /// Whether workbook structure, windows, or revisions are protected.
+    pub fn is_protected(&mut self) -> Result<bool> {
+        Ok(self
+            .engine
+            .workbook_features()?
+            .protection
+            .as_ref()
+            .is_some_and(|p| {
+                p.lock_structure == Some(true)
+                    || p.lock_windows == Some(true)
+                    || p.lock_revision == Some(true)
+                    || p.workbook_password.is_some()
+                    || p.workbook_hash_value.is_some()
+            }))
+    }
 
     /// Calculate every formula and store the results as cached values.
     /// Circular references are calculated iteratively when the workbook's

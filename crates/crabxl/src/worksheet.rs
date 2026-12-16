@@ -804,6 +804,35 @@ impl<'a> Worksheet<'a> {
         features.threaded_comments = comments;
         self.book.engine.set_sheet_features(self.id, features)
     }
+    /// Remove a threaded comment by `id`. Returns whether one was removed.
+    pub fn remove_threaded_comment(&mut self, id: &str) -> Result<bool> {
+        let mut features = self.features()?;
+        let before = features.threaded_comments.len();
+        features
+            .threaded_comments
+            .retain(|comment| comment.id.as_ref() != id);
+        let removed = features.threaded_comments.len() != before;
+        if removed {
+            self.book.engine.set_sheet_features(self.id, features)?;
+        }
+        Ok(removed)
+    }
+    /// Pivot tables attached to this worksheet.
+    pub fn pivot_tables(&mut self) -> Result<Vec<crate::features::PivotTable>> {
+        Ok(self.book.engine.sheet_pivots(self.id)?.to_vec())
+    }
+    /// Replace all pivot tables on this worksheet.
+    pub fn set_pivot_tables(&mut self, pivots: Vec<crate::features::PivotTable>) -> Result<()> {
+        self.book.engine.set_sheet_pivots(self.id, pivots)
+    }
+    /// Drawing shapes attached to this worksheet.
+    pub fn shapes(&mut self) -> Result<Vec<crate::features::Shape>> {
+        Ok(self.book.engine.sheet_shapes(self.id)?.to_vec())
+    }
+    /// Replace all drawing shapes on this worksheet.
+    pub fn set_shapes(&mut self, shapes: Vec<crate::features::Shape>) -> Result<()> {
+        self.book.engine.set_sheet_shapes(self.id, shapes)
+    }
     /// The hyperlink of a cell.
     pub fn hyperlink(&mut self, at: impl IntoCellRef) -> Result<Option<Hyperlink>> {
         let at = at.into_cell_ref()?;

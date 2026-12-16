@@ -972,3 +972,52 @@ fn threaded_comments_and_persons_round_trip_through_workbook_api() {
             .is_empty()
     );
 }
+
+#[test]
+fn advanced_workbook_and_worksheet_editing_api_round_trips() {
+    use crabxl::features::{ThreadedComment, WorkbookFormat};
+
+    let mut book = Workbook::new().unwrap();
+    {
+        let mut sheet = book.add_worksheet("Data").unwrap();
+        sheet
+            .add_threaded_comment(ThreadedComment::new(
+                "A1".parse().unwrap(),
+                "{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}",
+                "{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}",
+                "First",
+            ))
+            .unwrap();
+        assert!(
+            sheet
+                .remove_threaded_comment("{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}")
+                .unwrap()
+        );
+        assert!(!sheet.remove_threaded_comment("{missing}").unwrap());
+        assert!(sheet.pivot_tables().unwrap().is_empty());
+        assert!(sheet.shapes().unwrap().is_empty());
+    }
+
+    assert!(!book.is_protected().unwrap());
+    book.protect(Some("secret")).unwrap();
+    assert!(book.is_protected().unwrap());
+    assert_eq!(book.workbook_format(), WorkbookFormat::Xlsx);
+    book.set_workbook_format(WorkbookFormat::Xltx).unwrap();
+    assert!(book.external_links().unwrap().is_empty());
+    assert!(book.vba_project().unwrap().is_none());
+    assert!(book.workbook_metadata().unwrap().is_empty());
+
+    let mut book = reopen(&mut book);
+    assert!(book.is_protected().unwrap());
+    assert!(
+        book.protection()
+            .unwrap()
+            .and_then(|p| p.workbook_password)
+            .is_some()
+    );
+    assert_eq!(book.workbook_format(), WorkbookFormat::Xltx);
+
+    book.unprotect().unwrap();
+    let mut book = reopen(&mut book);
+    assert!(!book.is_protected().unwrap());
+}
