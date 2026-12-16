@@ -91,6 +91,7 @@ fn read_table<B: BufRead>(
     if !(has_id && has_display && has_ref) {
         return Err(super::invalid("Table is missing id, displayName or ref"));
     }
+    let root_namespaces = super::collect_namespaces(start)?;
     let mut columns_seen = false;
     children(xml, depth, |xml, name, e, d| {
         match name {
@@ -102,12 +103,22 @@ fn read_table<B: BufRead>(
             }
             b"tableColumns" if !columns_seen => {
                 columns_seen = true;
-                read_columns(xml, e, d, &mut t.table_columns)?
+                read_columns(xml, e, d, &mut t.table_columns)?;
+                for col in &mut t.table_columns {
+                    if let Some(ext) = col.ext_list.take() {
+                        col.ext_list = Some(super::inject_namespaces(ext, &root_namespaces));
+                    }
+                }
             }
             b"tableStyleInfo" if t.table_style_info.is_none() => {
                 t.table_style_info = Some(read_style_info(xml, e, d)?)
             }
-            b"extLst" if t.ext_list.is_none() => t.ext_list = Some(super::read_raw(xml, e, d)?),
+            b"extLst" if t.ext_list.is_none() => {
+                t.ext_list = Some(super::inject_namespaces(
+                    super::read_raw(xml, e, d)?,
+                    &root_namespaces,
+                ));
+            }
             _ => return Err(unknown_element()),
         }
         Ok(())

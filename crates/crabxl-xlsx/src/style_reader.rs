@@ -185,6 +185,7 @@ fn read_impl<B: BufRead>(
         records,
     };
     let mut root = false;
+    let mut root_namespaces = Vec::new();
     let mut seen = 0u32;
     loop {
         let f = xml.next()?;
@@ -196,6 +197,7 @@ fn read_impl<B: BufRead>(
                     && e.local_name().as_ref().as_bytes() == b"styleSheet"
                     && !root =>
             {
+                root_namespaces = crate::features::collect_namespaces(&e)?;
                 root = true;
             }
             Event::Start(e) if f.scope == Scope::Spreadsheet && f.depth == 2 && root => {
@@ -222,7 +224,10 @@ fn read_impl<B: BufRead>(
                 }
                 if number == 10 {
                     let open = e.into_owned();
-                    let raw = crate::features::read_raw(&mut xml, &open, 2)?;
+                    let raw = crate::features::inject_namespaces(
+                        crate::features::read_raw(&mut xml, &open, 2)?,
+                        &root_namespaces,
+                    );
                     budget.used = budget
                         .used
                         .checked_add(raw.len())

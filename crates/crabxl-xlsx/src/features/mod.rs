@@ -149,3 +149,59 @@ pub(crate) const WORKSHEET_ORDER: &[&[u8]] = &[
 pub(crate) fn worksheet_rank(name: &[u8]) -> Option<usize> {
     WORKSHEET_ORDER.iter().position(|item| *item == name)
 }
+
+/// Collect `xmlns:<prefix>="<uri>"` declarations from a root element start tag.
+pub(crate) fn collect_namespaces(
+    start: &quick_xml::events::BytesStart<'_>,
+) -> crabxl_core::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for attr in start.attributes() {
+        let attr = attr.map_err(|_| invalid("Malformed attribute on root element"))?;
+        let key = attr.key.as_ref();
+        if key.starts_with("xmlns:") {
+            let value = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map_err(|_| invalid("Invalid namespace URI"))?
+                .into_owned();
+            out.push((key.to_owned(), value));
+        }
+    }
+    Ok(out)
+}
+
+/// Ensure any prefixed `xmlns:<prefix>` declarations inherited from a part's
+/// root element are present on a retained raw XML element (such as `<extLst>`)
+/// so it remains valid XML when the part's root tag is rewritten.
+pub(crate) fn inject_namespaces(raw: Box<str>, namespaces: &[(String, String)]) -> Box<str> {
+    if namespaces.is_empty() {
+        return raw;
+    }
+    let Some(open_end) = raw.find('>') else {
+        return raw;
+    };
+    let (head, tail) = raw.split_at(open_end);
+    let self_closing = head.ends_with('/');
+    let insert_at = if self_closing { open_end - 1 } else { open_end };
+    let (prefix_part, suffix_part) = raw.split_at(insert_at);
+    let mut additions = String::new();
+    for (name, uri) in namespaces {
+        // Only inject if the prefix is actually referenced in the raw element
+        // and not already declared on the element's opening tag.
+        let prefix = &name["xmlns:".len()..];
+        let uses_prefix =
+            raw.contains(&format!("<{prefix}:")) || raw.contains(&format!(" {prefix}:"));
+        let already_declared = head.contains(&format!("{name}="));
+        if uses_prefix && !already_declared {
+            additions.push(' ');
+            additions.push_str(name);
+            additions.push_str("=\"");
+            additions.push_str(uri);
+            additions.push('"');
+        }
+    }
+    if additions.is_empty() {
+        return raw;
+    }
+    let _ = tail;
+    format!("{prefix_part}{additions}{suffix_part}").into_boxed_str()
+}
