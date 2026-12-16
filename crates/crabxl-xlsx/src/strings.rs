@@ -314,6 +314,23 @@ impl SharedStrings {
         let mut root = false;
         loop {
             if let Some(entry) = xml.buffered_plain_shared_text(|text| {
+                if memchr::memchr(b'&', text.as_bytes()).is_some() {
+                    if text.contains("_x")
+                        || text.contains("]]>")
+                        || crate::encode::validate_xml_text(text).is_err()
+                    {
+                        return Ok(None);
+                    }
+                    let Some(std::borrow::Cow::Owned(decoded)) =
+                        crate::xml::unescape_predefined(text)
+                    else {
+                        return Ok(None);
+                    };
+                    if table.stats.entries >= options.max_entries {
+                        return Err(limit("Shared-string entry limit exceeded"));
+                    }
+                    return Ok(Some(Entry::plain(decoded.into_boxed_str(), share_values)));
+                }
                 if table.stats.entries >= options.max_entries {
                     return Err(limit("Shared-string entry limit exceeded"));
                 }

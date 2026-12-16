@@ -620,14 +620,13 @@ fn plain_shared_text_token(
     if maximum < 5 || !bytes.starts_with(b"<si><t>") {
         return None;
     }
-    let length = bytes.get(7..)?.iter().position(|byte| *byte == b'<')?;
-    let value = bytes.get(7..7 + length)?;
+    let body = &bytes[7..];
+    let length = memchr::memchr2(b'<', b'\r', body)?;
+    let value = &body[..length];
     if length.saturating_add(1) > maximum
         || length > cell_maximum
-        || !bytes.get(7 + length..)?.starts_with(b"</t></si>")
-        // Entities and XML line-ending normalization retain the event path.
+        || !body[length..].starts_with(b"</t></si>")
         || !value.is_ascii()
-        || value.iter().any(|byte| matches!(byte, b'&' | b'\r'))
     {
         return None;
     }

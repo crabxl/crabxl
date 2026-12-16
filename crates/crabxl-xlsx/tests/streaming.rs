@@ -1378,6 +1378,8 @@ fn shared_text_modes_preserve_ids_entities_whitespace_and_owned_lifetimes() {
         ("  spaced\ttext\n", "  spaced\ttext\n"),
         ("line\r\nbreak", "line\nbreak"),
         ("a &amp; b", "a & b"),
+        ("&lt;&amp;&gt;&quot;&apos;&amp;lt;", "<&>\"'&lt;"),
+        ("_x0041_ &amp; café", "A & café"),
         ("_x005F_x0041_", "_x0041_"),
         ("CR _x000D_ here", "CR \r here"),
         ("_xD83E__xDD80_ _xD83E_", "🦀 _xD83E_"),
