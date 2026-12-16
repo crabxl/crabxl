@@ -1,6 +1,6 @@
 //! Formula calculation before saving.
 use super::LoadedWorkbook;
-use crabxl_calc::{CalcStats, Calculation};
+use crabxl_calc::{CalcOptions, CalcStats, Calculation, Iteration};
 use crabxl_core::{Cell, CellAddress, CellValue, Result};
 use std::{
     collections::HashMap,
@@ -15,12 +15,26 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
     /// Call this right before saving: the next save keeps the new cached
     /// values, and edits made in between leave them out of date.
     /// Excel still recalculates the workbook when it opens it.
+    ///
+    /// Circular references are calculated iteratively when the workbook's
+    /// calculation properties turn iteration on.
     pub fn calculate(&mut self) -> Result<CalcStats> {
+        let iteration = self
+            .workbook_features()?
+            .calculation
+            .as_ref()
+            .and_then(Iteration::from_calc_properties);
+        self.calculate_with(&CalcOptions::new(crate::max_threads()).with_iteration(iteration))
+    }
+
+    /// Calculate as [`calculate`](Self::calculate) does, with these options
+    /// instead of the workbook's calculation properties.
+    pub fn calculate_with(&mut self, options: &CalcOptions) -> Result<CalcStats> {
         let mut stats = CalcStats::default();
         if self.options.read.data_only {
             return Ok(stats);
         }
-        let mut calculation = Calculation::new(self.bank.epoch(), crate::max_threads());
+        let mut calculation = Calculation::with_options(self.bank.epoch(), options);
         let mut formulas: HashMap<(usize, CellAddress), CellValue> = HashMap::new();
         let mut add = |calculation: &mut Calculation, position: usize, cell: &Cell| {
             if matches!(cell.value.unannotated(), CellValue::Formula(_)) {

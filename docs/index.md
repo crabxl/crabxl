@@ -101,6 +101,20 @@ programs that do not calculate formulas, such as pandas, see current results.
 Call it right before you save. Array and data-table formulas are not
 calculated.
 
+A formula in a circular reference gets no result unless iterative
+calculation is on. `Workbook::set_iteration` turns it on in the file, as
+Excel's "Enable iterative calculation" setting does, and `calculate` follows
+it. `Workbook::calculate_with` takes `CalcOptions` to override the setting
+for one calculation:
+
+```rust
+use crabxl::{CalcOptions, Iteration};
+
+book.set_iteration(Some(Iteration { max_iterations: 100, max_change: 0.001 }))?;
+book.calculate()?;
+book.calculate_with(&CalcOptions::new(1).with_iteration(None))?;
+```
+
 ## Saving without data loss
 
 A save copies every part you did not change, byte for byte. When a save would

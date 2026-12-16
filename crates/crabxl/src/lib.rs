@@ -81,4 +81,4 @@ pub use workbook::{
 pub use worksheet::{Cell, Worksheet};
 
 #[cfg(feature = "calc")]
-pub use crabxl_calc::CalcStats;
+pub use crabxl_calc::{CalcOptions, CalcStats, Iteration};

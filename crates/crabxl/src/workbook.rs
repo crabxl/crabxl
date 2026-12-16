@@ -403,9 +403,46 @@ impl Workbook {
     }
 
     /// Calculate every formula and store the results as cached values.
+    /// Circular references are calculated iteratively when the workbook's
+    /// [iteration](Self::iteration) setting is on.
     #[cfg(feature = "calc")]
     pub fn calculate(&mut self) -> Result<crabxl_calc::CalcStats> {
         self.engine.calculate()
+    }
+
+    /// Calculate with these options instead of the workbook's settings.
+    #[cfg(feature = "calc")]
+    pub fn calculate_with(
+        &mut self,
+        options: &crabxl_calc::CalcOptions,
+    ) -> Result<crabxl_calc::CalcStats> {
+        self.engine.calculate_with(options)
+    }
+
+    /// The workbook's iterative calculation setting, which Excel and
+    /// [`calculate`](Self::calculate) use for circular references.
+    #[cfg(feature = "calc")]
+    pub fn iteration(&mut self) -> Result<Option<crabxl_calc::Iteration>> {
+        Ok(self
+            .engine
+            .workbook_features()?
+            .calculation
+            .as_ref()
+            .and_then(crabxl_calc::Iteration::from_calc_properties))
+    }
+
+    /// Turn iterative calculation on with these limits, or off with None.
+    #[cfg(feature = "calc")]
+    pub fn set_iteration(&mut self, iteration: Option<crabxl_calc::Iteration>) -> Result<()> {
+        let mut features = self.engine.workbook_features()?.clone();
+        if iteration.is_none() && features.calculation.is_none() {
+            return Ok(());
+        }
+        let calculation = features
+            .calculation
+            .get_or_insert_with(|| crabxl_core::XmlElement::new("calcPr"));
+        crabxl_calc::Iteration::apply_to(iteration, calculation);
+        self.engine.set_workbook_features(features)
     }
 
     /// Save to a path with the default options. The save is atomic: the file

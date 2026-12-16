@@ -4,14 +4,15 @@
 //! as the formula's cached value, so the saved file shows values without
 //! being opened in Excel first. [`Calculation`] takes the cells, tables and
 //! names one by one, for workbooks that are not a [`Workbook`] model.
+//! [`CalcOptions`] sets threads and iterative calculation.
 use crabxl_core::{
     Cell, CellAddress, CellError, CellRange, CellValue, DateEpoch, Error, ErrorKind, FormulaType,
-    Result, SheetId, Workbook,
+    Result, SheetId, Workbook, XmlElement,
     features::{DefinedName, Table},
 };
 use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
 use formualizer_eval::engine::{
-    FormulaParsePolicy, TemporalEgress,
+    CycleConfig, FormulaParsePolicy, TemporalEgress,
     named_range::{NameScope, NamedDefinition},
 };
 use formualizer_workbook::{Workbook as Engine, WorkbookConfig, traits::CellData};
@@ -25,6 +26,102 @@ pub struct CalcStats {
     /// Formulas with no result, whose cached value was removed: array and
     /// data-table formulas, rejected formulas and results XLSX cannot store.
     pub skipped: usize,
+}
+
+/// Iterative calculation: how circular references are calculated, as in
+/// Excel's "Enable iterative calculation" setting.
+///
+/// Each pass calculates every formula of a circular reference once, using
+/// the results of the previous pass. Calculation stops when no result
+/// changes by `max_change` or more, or after `max_iterations` passes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Iteration {
+    /// The most passes, at least 1. Excel's default is 100.
+    pub max_iterations: u32,
+    /// The change below which a result counts as final, at least 0.
+    /// Excel's default is 0.001.
+    pub max_change: f64,
+}
+
+impl Default for Iteration {
+    /// Excel's defaults: 100 passes, maximum change 0.001.
+    fn default() -> Self {
+        Self {
+            max_iterations: 100,
+            max_change: 0.001,
+        }
+    }
+}
+
+impl Iteration {
+    /// The iterative calculation setting of a workbook's calculation
+    /// properties (the `calcPr` element): None unless `iterate` is on.
+    /// A missing or invalid `iterateCount` or `iterateDelta` takes Excel's
+    /// default.
+    pub fn from_calc_properties(properties: &XmlElement) -> Option<Self> {
+        if !matches!(properties.attribute("iterate"), Some("1" | "true")) {
+            return None;
+        }
+        let default = Self::default();
+        Some(Self {
+            max_iterations: properties
+                .attribute("iterateCount")
+                .and_then(|count| count.trim().parse().ok())
+                .unwrap_or(default.max_iterations),
+            max_change: properties
+                .attribute("iterateDelta")
+                .and_then(|delta| delta.trim().parse().ok())
+                .unwrap_or(default.max_change),
+        })
+    }
+
+    /// Write this setting into calculation properties; None turns iterative
+    /// calculation off. Other attributes are kept.
+    pub fn apply_to(iteration: Option<Self>, properties: &mut XmlElement) {
+        properties
+            .attributes
+            .retain(|(name, _)| !matches!(&**name, "iterate" | "iterateCount" | "iterateDelta"));
+        if let Some(iteration) = iteration {
+            properties.set_attribute("iterate", "1");
+            properties.set_attribute("iterateCount", iteration.max_iterations.to_string());
+            properties.set_attribute("iterateDelta", iteration.max_change.to_string());
+        }
+    }
+
+    fn cycle(self) -> CycleConfig {
+        let max_change = if self.max_change.is_finite() && self.max_change >= 0.0 {
+            self.max_change
+        } else {
+            Self::default().max_change
+        };
+        CycleConfig::iterate(self.max_iterations.max(1), max_change)
+    }
+}
+
+/// How to calculate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct CalcOptions {
+    /// The most engine threads; 1 calculates on the calling thread.
+    pub threads: usize,
+    /// Iterative calculation of circular references. With None, a formula
+    /// in a circular reference gets no result.
+    pub iteration: Option<Iteration>,
+}
+
+impl CalcOptions {
+    /// Calculate on at most `threads` threads, without iteration.
+    pub fn new(threads: usize) -> Self {
+        Self {
+            threads,
+            iteration: None,
+        }
+    }
+    /// Set iterative calculation.
+    pub fn with_iteration(mut self, iteration: Option<Iteration>) -> Self {
+        self.iteration = iteration;
+        self
+    }
 }
 
 fn failure(error: impl std::fmt::Display) -> Error {
@@ -118,9 +215,18 @@ impl Calculation {
     /// Start a calculation with this date system. `threads` limits the
     /// engine's threads; 1 calculates on the calling thread.
     pub fn new(epoch: DateEpoch, threads: usize) -> Self {
+        Self::with_options(epoch, &CalcOptions::new(threads))
+    }
+
+    /// Start a calculation with this date system and these options.
+    pub fn with_options(epoch: DateEpoch, options: &CalcOptions) -> Self {
+        let threads = options.threads;
         let mut config = WorkbookConfig::ephemeral();
         config.eval.enable_parallel = threads > 1;
         config.eval.max_threads = Some(threads.max(1));
+        if let Some(iteration) = options.iteration {
+            config.eval.cycle = iteration.cycle();
+        }
         config.eval.temporal_egress = TemporalEgress::Serial;
         // A malformed formula becomes an error value instead of failing all.
         config.eval.formula_parse_policy = FormulaParsePolicy::CoerceToError;
@@ -308,8 +414,21 @@ fn position(address: CellAddress) -> (u32, u32) {
 /// Calculate every formula of `book` and store each result as the formula's
 /// cached value; a formula without a result loses its old cached value.
 /// `threads` limits the engine's threads; 1 calculates on the calling thread.
+/// Circular references are calculated iteratively when the workbook's
+/// calculation properties turn iteration on.
 pub fn calculate(book: &mut Workbook, threads: usize) -> Result<CalcStats> {
-    let mut calculation = Calculation::new(book.epoch(), threads);
+    let iteration = book
+        .features()
+        .and_then(|features| features.calculation.as_ref())
+        .and_then(Iteration::from_calc_properties);
+    calculate_with(book, &CalcOptions::new(threads).with_iteration(iteration))
+}
+
+/// Calculate every formula of `book` with these options, ignoring the
+/// workbook's own calculation properties, and store the results as in
+/// [`calculate`].
+pub fn calculate_with(book: &mut Workbook, options: &CalcOptions) -> Result<CalcStats> {
+    let mut calculation = Calculation::with_options(book.epoch(), options);
     let ids: Vec<SheetId> = book.sheets().map(|(id, _)| id).collect();
     for (id, sheet) in book.sheets() {
         let position = calculation.add_sheet(sheet.name())?;
@@ -363,7 +482,7 @@ pub fn calculate(book: &mut Workbook, threads: usize) -> Result<CalcStats> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crabxl_core::{Formula, StyleId, WorkbookLimits};
+    use crabxl_core::{Formula, StyleId, WorkbookFeatures, WorkbookLimits};
 
     fn set(book: &mut Workbook, id: SheetId, address: &str, value: CellValue) {
         let address: CellAddress = address.parse().unwrap();
@@ -422,5 +541,140 @@ mod tests {
             Some(CellValue::Error(Box::new(CellError::new("#DIV/0!"))))
         );
         assert_eq!(cache(&book, sums, "A5"), Some(CellValue::Number(0.0)));
+    }
+
+    fn calc_properties(attributes: &[(&str, &str)]) -> XmlElement {
+        let mut properties = XmlElement::new("calcPr");
+        for (name, value) in attributes {
+            properties.set_attribute(*name, *value);
+        }
+        properties
+    }
+
+    /// A1 = B1/2 + 1 and B1 = A1 meet at 2.
+    fn circular_book() -> (Workbook, SheetId) {
+        let mut book = Workbook::new(WorkbookLimits::default()).unwrap();
+        let id = book.create_sheet("Loop").unwrap();
+        set(&mut book, id, "A1", formula("B1/2+1"));
+        set(&mut book, id, "B1", formula("A1"));
+        set(&mut book, id, "C1", formula("C1+1"));
+        set(&mut book, id, "D1", formula("A1*10"));
+        (book, id)
+    }
+
+    fn number(value: Option<CellValue>) -> f64 {
+        match value {
+            Some(CellValue::Number(number)) => number,
+            other => panic!("not a number: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn circular_references_have_no_result_without_iteration() {
+        let (mut book, id) = circular_book();
+        calculate(&mut book, 1).unwrap();
+        assert_eq!(cache(&book, id, "A1"), None);
+        assert_eq!(cache(&book, id, "C1"), None);
+    }
+
+    #[test]
+    fn iteration_converges_within_the_maximum_change() {
+        let (mut book, id) = circular_book();
+        let options = CalcOptions::new(1).with_iteration(Some(Iteration {
+            max_iterations: 1000,
+            max_change: 1e-9,
+        }));
+        calculate_with(&mut book, &options).unwrap();
+        assert!((number(cache(&book, id, "A1")) - 2.0).abs() < 1e-6);
+        assert!((number(cache(&book, id, "B1")) - 2.0).abs() < 1e-6);
+        // A formula that depends on the loop sees its final result.
+        assert!((number(cache(&book, id, "D1")) - 20.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn iteration_stops_after_the_maximum_passes() {
+        let (mut book, id) = circular_book();
+        let options = CalcOptions::new(1).with_iteration(Some(Iteration {
+            max_iterations: 7,
+            max_change: 0.0,
+        }));
+        calculate_with(&mut book, &options).unwrap();
+        // C1 = C1 + 1 adds 1 per pass.
+        assert_eq!(number(cache(&book, id, "C1")), 7.0);
+    }
+
+    #[test]
+    fn workbook_calculation_properties_turn_iteration_on() {
+        let (mut book, id) = circular_book();
+        book.set_features(Some(WorkbookFeatures {
+            calculation: Some(calc_properties(&[("iterate", "1"), ("iterateCount", "3")])),
+            ..WorkbookFeatures::default()
+        }));
+        calculate(&mut book, 2).unwrap();
+        assert_eq!(number(cache(&book, id, "C1")), 3.0);
+    }
+
+    #[test]
+    fn iteration_reads_calc_properties_with_excel_defaults() {
+        assert_eq!(
+            Iteration::from_calc_properties(&calc_properties(&[("iterateCount", "5")])),
+            None
+        );
+        assert_eq!(
+            Iteration::from_calc_properties(&calc_properties(&[("iterate", "0")])),
+            None
+        );
+        assert_eq!(
+            Iteration::from_calc_properties(&calc_properties(&[("iterate", "true")])),
+            Some(Iteration::default())
+        );
+        assert_eq!(
+            Iteration::from_calc_properties(&calc_properties(&[
+                ("iterate", "1"),
+                ("iterateCount", "250"),
+                ("iterateDelta", "1E-4"),
+            ])),
+            Some(Iteration {
+                max_iterations: 250,
+                max_change: 1e-4
+            })
+        );
+        assert_eq!(
+            Iteration::from_calc_properties(&calc_properties(&[
+                ("iterate", "1"),
+                ("iterateCount", "-1"),
+                ("iterateDelta", "x"),
+            ])),
+            Some(Iteration::default())
+        );
+    }
+
+    #[test]
+    fn invalid_limits_are_clamped_rather_than_rejected() {
+        let (mut book, id) = circular_book();
+        let options = CalcOptions::new(1).with_iteration(Some(Iteration {
+            max_iterations: 0,
+            max_change: f64::NAN,
+        }));
+        calculate_with(&mut book, &options).unwrap();
+        assert_eq!(number(cache(&book, id, "C1")), 1.0);
+    }
+
+    #[test]
+    fn iteration_writes_calc_properties_and_keeps_other_attributes() {
+        let mut properties = calc_properties(&[("calcId", "191029"), ("iterateCount", "9")]);
+        let iteration = Iteration {
+            max_iterations: 50,
+            max_change: 0.5,
+        };
+        Iteration::apply_to(Some(iteration), &mut properties);
+        assert_eq!(properties.attribute("calcId"), Some("191029"));
+        assert_eq!(
+            Iteration::from_calc_properties(&properties),
+            Some(iteration)
+        );
+        Iteration::apply_to(None, &mut properties);
+        assert_eq!(properties.attributes.len(), 1);
+        assert_eq!(Iteration::from_calc_properties(&properties), None);
     }
 }

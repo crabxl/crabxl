@@ -803,3 +803,37 @@ fn printing_filters_outline_charts_and_pictures_round_trip() {
             .is_err()
     );
 }
+
+#[cfg(feature = "calc")]
+#[test]
+fn iterative_calculation_setting_round_trips_and_calculates() {
+    use crabxl::{CalcOptions, Iteration};
+    let mut book = Workbook::new().unwrap();
+    let mut sheet = book.add_worksheet("Loop").unwrap();
+    sheet.set_formula("A1", "=A1+1").unwrap();
+    assert_eq!(book.iteration().unwrap(), None);
+    let iteration = Iteration {
+        max_iterations: 4,
+        max_change: 0.0,
+    };
+    book.set_iteration(Some(iteration)).unwrap();
+
+    let mut book = reopen(&mut book);
+    assert_eq!(book.iteration().unwrap(), Some(iteration));
+    book.calculate().unwrap();
+    let value = |book: &mut Workbook| book.worksheet("Loop").unwrap().value("A1").unwrap();
+    assert_eq!(value(&mut book), Value::from(4));
+
+    let options = CalcOptions::new(1).with_iteration(Some(Iteration {
+        max_iterations: 2,
+        max_change: 0.0,
+    }));
+    book.calculate_with(&options).unwrap();
+    assert_eq!(value(&mut book), Value::from(2));
+
+    book.set_iteration(None).unwrap();
+    let mut book = reopen(&mut book);
+    assert_eq!(book.iteration().unwrap(), None);
+    book.calculate().unwrap();
+    assert_eq!(value(&mut book), Value::Blank);
+}
