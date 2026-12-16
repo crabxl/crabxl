@@ -19,6 +19,45 @@ fn reopen(book: &mut Workbook) -> Workbook {
     Workbook::from_reader(bytes, &OpenOptions::new()).unwrap()
 }
 
+#[test]
+fn remove_defined_name_from_only_the_requested_scope() {
+    let mut book = Workbook::new().unwrap();
+    book.add_worksheet("First").unwrap();
+    book.add_worksheet("Second").unwrap();
+    let name = DefinedName::new("Total", "First!$A$1").unwrap();
+    book.add_defined_name(name.clone()).unwrap();
+    book.add_defined_name(name.clone().with_sheet_scope("First"))
+        .unwrap();
+    book.add_defined_name(name.with_sheet_scope("Second"))
+        .unwrap();
+
+    assert_eq!(
+        book.remove_defined_name_in_sheet("Total", "Missing")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SheetNotFound
+    );
+    book.remove_defined_name_in_sheet("total", "fIRST").unwrap();
+    assert_eq!(
+        book.remove_defined_name_in_sheet("Total", "First")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        reopen(&mut book)
+            .defined_names()
+            .unwrap()
+            .iter()
+            .map(DefinedName::sheet)
+            .collect::<Vec<_>>(),
+        [None, Some("Second")]
+    );
+
+    book.remove_defined_name("total").unwrap();
+    assert_eq!(book.defined_names().unwrap()[0].sheet(), Some("Second"));
+}
+
 fn png() -> Vec<u8> {
     // A valid 1x1 PNG.
     vec![

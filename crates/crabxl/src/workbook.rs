@@ -350,18 +350,11 @@ impl Workbook {
     }
     /// Add a defined name, or replace one with the same name and scope.
     pub fn add_defined_name(&mut self, name: DefinedName) -> Result<()> {
-        let scope = match &name.sheet {
-            Some(sheet) => {
-                let id = self.id(sheet)?;
-                Some(
-                    self.ids()
-                        .iter()
-                        .position(|(other, _)| *other == id)
-                        .unwrap_or(0) as u32,
-                )
-            }
-            None => None,
-        };
+        let scope = name
+            .sheet
+            .as_deref()
+            .map(|sheet| self.defined_name_scope(sheet))
+            .transpose()?;
         let mut features = self.engine.workbook_features()?.clone();
         features.defined_names.retain(|other| {
             !(other.name.eq_ignore_ascii_case(&name.name) && other.local_sheet_id == scope)
@@ -378,10 +371,31 @@ impl Workbook {
     }
     /// Remove a workbook-wide defined name.
     pub fn remove_defined_name(&mut self, name: &str) -> Result<()> {
+        self.remove_defined_name_at_scope(name, None)
+    }
+    /// Remove a defined name local to `sheet`, leaving names in other scopes intact.
+    /// The name and sheet are matched without regard to ASCII case.
+    pub fn remove_defined_name_in_sheet(&mut self, name: &str, sheet: &str) -> Result<()> {
+        let scope = self.defined_name_scope(sheet)?;
+        self.remove_defined_name_at_scope(name, Some(scope))
+    }
+    fn defined_name_scope(&self, sheet: &str) -> Result<u32> {
+        self.ids()
+            .iter()
+            .position(|(_, name)| name.eq_ignore_ascii_case(sheet))
+            .map(|index| index as u32)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::SheetNotFound,
+                    format!("No sheet named '{sheet}'"),
+                )
+            })
+    }
+    fn remove_defined_name_at_scope(&mut self, name: &str, scope: Option<u32>) -> Result<()> {
         let mut features = self.engine.workbook_features()?.clone();
         let before = features.defined_names.len();
         features.defined_names.retain(|other| {
-            !(other.name.eq_ignore_ascii_case(name) && other.local_sheet_id.is_none())
+            !(other.name.eq_ignore_ascii_case(name) && other.local_sheet_id == scope)
         });
         if features.defined_names.len() == before {
             return Err(Error::new(
