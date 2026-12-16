@@ -416,15 +416,7 @@ pub fn tokenize_formula(source: &str, maximum: usize) -> Result<Vec<FormulaToken
                     index += 1;
                     (TokenKind::Function, TokenSubtype::Open)
                 } else {
-                    let value = &source[start..index];
-                    let subtype = if matches!(value, "TRUE" | "FALSE") {
-                        TokenSubtype::Logical
-                    } else if value.parse::<f64>().is_ok() {
-                        TokenSubtype::Number
-                    } else {
-                        TokenSubtype::Range
-                    };
-                    (TokenKind::Operand, subtype)
+                    (TokenKind::Operand, TokenSubtype::None)
                 }
             }
         };
