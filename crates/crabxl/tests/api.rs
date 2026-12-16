@@ -263,6 +263,19 @@ fn worksheet_views_round_trip_and_preserve_cells() {
 }
 
 #[test]
+fn worksheet_views_reject_invalid_text_on_new_sheet() {
+    let mut book = Workbook::new().unwrap();
+    let mut sheet = book.add_worksheet("Report").unwrap();
+    let original = sheet.sheet_views().unwrap();
+    let mut views = original.clone();
+    views.views[0].top_left_cell = Some("A1\u{b}".into());
+    let error = sheet.set_sheet_views(views).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.sheet(), Some("Report"));
+    assert_eq!(sheet.sheet_views().unwrap(), original);
+}
+
+#[test]
 fn objects_round_trip() {
     let mut book = Workbook::new().unwrap();
     let mut sheet = book.add_worksheet("Sales").unwrap();

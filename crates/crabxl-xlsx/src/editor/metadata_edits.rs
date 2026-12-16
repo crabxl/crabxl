@@ -96,18 +96,13 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 Error::new(ErrorKind::SheetNotFound, "Worksheet view source not found")
             })?;
         let part = info.part().to_owned();
-        let old = self
+        let node = METADATA_ENTRY_BYTES.saturating_add(part.len());
+        let previous = self
             .view_patches
             .get(&part)
-            .map_or(0, |views| views.memory_bytes());
-        let node = if self.view_patches.contains_key(&part) {
-            0
-        } else {
-            METADATA_ENTRY_BYTES.saturating_add(part.len())
-        };
-        let bytes = self
-            .patch_bytes
-            .saturating_sub(old)
+            .map_or(0, |views| node.saturating_add(views.memory_bytes()));
+        let without_view = self.patch_bytes.saturating_sub(previous);
+        let bytes = without_view
             .saturating_add(node)
             .saturating_add(views.memory_bytes());
         if bytes > self.options.max_patch_bytes {
@@ -119,8 +114,15 @@ impl<R: Read + Seek> WorkbookEditor<R> {
             .allowance
             .retained_data_bytes
             .saturating_sub(bytes.max(self.patch_bytes));
-        self.book
-            .sheet_views_with_allowance(sheet, source_allowance)?;
+        if self
+            .book
+            .sheet_views_with_allowance(sheet, source_allowance)?
+            == views
+        {
+            self.view_patches.remove(&part);
+            self.patch_bytes = without_view;
+            return Ok(());
+        }
         self.view_patches.insert(part, Box::new(views));
         self.patch_bytes = bytes;
         Ok(())

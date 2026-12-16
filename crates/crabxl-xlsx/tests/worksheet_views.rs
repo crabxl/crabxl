@@ -359,6 +359,61 @@ fn pure_view_edits_retain_chain_even_under_value_rejection_policy() {
 }
 
 #[test]
+fn setting_original_views_preserves_unknown_content() {
+    let bytes = fixture(None);
+    let body = part(&bytes, "xl/worksheets/sheet1.xml").replace(
+        "<sheetData>",
+        r#"<sheetViews><sheetView workbookViewId="0"><pivotSelection/></sheetView></sheetViews><sheetData>"#,
+    );
+    assert!(body.contains("<pivotSelection/>"));
+    let bytes = replace_part(&bytes, "xl/worksheets/sheet1.xml", &body);
+    let mut editor = WorkbookEditor::new(Cursor::new(&bytes)).unwrap();
+    let original = editor.sheet_views("Sheet").unwrap();
+    editor.set_sheet_views("Sheet", original.clone()).unwrap();
+    assert!(!editor.is_dirty());
+
+    let mut changed = original.clone();
+    changed.views[0].zoom_scale = Some(150);
+    editor.set_sheet_views("Sheet", changed).unwrap();
+    assert!(editor.is_dirty());
+    editor.set_sheet_views("Sheet", original).unwrap();
+    assert_eq!(editor.patch_bytes(), 0);
+    let (saved, _) = editor
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    assert_eq!(part(saved.get_ref(), "xl/worksheets/sheet1.xml"), body);
+}
+
+#[test]
+fn edited_view_extensions_keep_enclosing_namespace_bindings() {
+    let bytes = fixture(None);
+    let body = part(&bytes, "xl/worksheets/sheet1.xml").replace(
+        "<sheetData>",
+        r#"<sheetViews xmlns:e="urn:views"><sheetView workbookViewId="0" xmlns:e="urn:view"><extLst><ext uri="urn:1"><e:marker/></ext></extLst></sheetView><extLst><ext uri="urn:2"><e:marker/></ext></extLst></sheetViews><sheetData>"#,
+    );
+    assert!(body.contains("<e:marker/>"));
+    let bytes = replace_part(&bytes, "xl/worksheets/sheet1.xml", &body);
+    let mut editor = WorkbookEditor::new(Cursor::new(&bytes)).unwrap();
+    let mut views = editor.sheet_views("Sheet").unwrap();
+    views.views[0].zoom_scale = Some(150);
+    editor.set_sheet_views("Sheet", views.clone()).unwrap();
+    let (saved, _) = editor
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    let mut reader = WorkbookReader::new(saved).unwrap();
+    let reread = reader.sheet_views("Sheet").unwrap();
+    assert_eq!(reread, views);
+    assert!(
+        reread.views[0]
+            .ext_list
+            .as_deref()
+            .unwrap()
+            .contains("xmlns:e=\"urn:view\"")
+    );
+    assert!(reread.ext_list.unwrap().contains("xmlns:e=\"urn:views\""));
+}
+
+#[test]
 fn sheet_view_and_views_ext_lists_survive_freeze_edits() {
     let bytes = fixture(None);
     let sheet_xml = part(&bytes, "xl/worksheets/sheet1.xml").replace(

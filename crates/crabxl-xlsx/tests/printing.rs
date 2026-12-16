@@ -474,9 +474,9 @@ fn validated_shrinking_replacements_do_not_reparse_source_under_live_overlays() 
     let mut probe = WorkbookEditor::new(Cursor::new(&bytes)).unwrap();
     probe.set_print_settings("Sheet", large.clone()).unwrap();
     let print_charge = probe.patch_bytes();
-    probe
-        .set_sheet_views("Sheet", SheetViews::default())
-        .unwrap();
+    let mut views = SheetViews::default();
+    views.views[0].zoom_scale = Some(150);
+    probe.set_sheet_views("Sheet", views.clone()).unwrap();
     let full_charge = probe.patch_bytes();
     let view_work = WorkbookReader::new(Cursor::new(&bytes))
         .unwrap()
@@ -497,9 +497,7 @@ fn validated_shrinking_replacements_do_not_reparse_source_under_live_overlays() 
     )
     .unwrap();
     editor.set_print_settings("Sheet", large).unwrap();
-    editor
-        .set_sheet_views("Sheet", SheetViews::default())
-        .unwrap();
+    editor.set_sheet_views("Sheet", views).unwrap();
     let before = editor.patch_bytes();
     editor
         .set_print_settings("Sheet", PrintSettings::default())

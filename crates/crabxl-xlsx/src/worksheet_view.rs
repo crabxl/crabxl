@@ -120,7 +120,10 @@ use crate::xml::{Scope, XmlStream};
 use crabxl_core::{
     Error, ErrorKind, Pane, PanePosition, PaneState, Selection, SheetView, ViewMode,
 };
-use quick_xml::events::Event;
+use quick_xml::events::attributes::Attribute;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{PrefixDeclaration, QName};
+use std::borrow::Cow;
 use std::io::BufRead;
 
 fn invalid(message: &str) -> Error {
@@ -138,6 +141,57 @@ fn position(value: &str) -> Result<PanePosition> {
 /// Unknown attributes are skipped by `attributes`, which notes the loss.
 fn unsupported() -> Error {
     crate::features::unknown_attribute()
+}
+
+fn read_extension<B: BufRead>(
+    xml: &mut XmlStream<B>,
+    mut start: BytesStart<'_>,
+    depth: usize,
+    maximum: usize,
+) -> Result<Box<str>> {
+    let mut default_bound = false;
+    for (prefix, namespace) in xml.namespaces().bindings() {
+        let name = match prefix {
+            PrefixDeclaration::Default => {
+                default_bound = true;
+                "xmlns".to_owned()
+            }
+            PrefixDeclaration::Named(prefix) => format!("xmlns:{prefix}"),
+        };
+        if start
+            .try_get_attribute(&name)
+            .map_err(|_| invalid("Invalid worksheet extension attributes"))?
+            .is_none()
+        {
+            // Resolver values already contain XML entity references.
+            let value = namespace.into_inner().replace('"', "&quot;");
+            if start
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(4)
+                > maximum
+            {
+                return Err(Error::new(
+                    ErrorKind::MemoryBudgetExceeded,
+                    "Worksheet view metadata allowance exceeded",
+                ));
+            }
+            start.push_attribute(Attribute {
+                key: QName(&name),
+                value: Cow::Owned(value),
+            });
+        }
+    }
+    if !default_bound
+        && start
+            .try_get_attribute("xmlns")
+            .map_err(|_| invalid("Invalid worksheet extension attributes"))?
+            .is_none()
+    {
+        start.push_attribute(("xmlns", ""));
+    }
+    crate::features::read_raw(xml, &start, depth)
 }
 
 // Header scanning deliberately stops before sheetData and does not validate the
@@ -354,7 +408,7 @@ fn read_header_inner<B: BufRead>(xml: &mut XmlStream<B>, maximum: usize) -> Resu
                             .ok_or_else(|| invalid("Extension list outside worksheet view"))?;
                         if view.ext_list.is_none() {
                             let start = e.into_owned();
-                            view.ext_list = Some(crate::features::read_raw(xml, &start, depth)?);
+                            view.ext_list = Some(read_extension(xml, start, depth, maximum)?);
                         } else {
                             unknown = Some(depth);
                         }
@@ -362,7 +416,7 @@ fn read_header_inner<B: BufRead>(xml: &mut XmlStream<B>, maximum: usize) -> Resu
                     (3, b"extLst") if views.ext_list.is_none() => {
                         let depth = frame.depth;
                         let start = e.into_owned();
-                        views.ext_list = Some(crate::features::read_raw(xml, &start, depth)?);
+                        views.ext_list = Some(read_extension(xml, start, depth, maximum)?);
                     }
                     _ => unknown = Some(frame.depth),
                 }

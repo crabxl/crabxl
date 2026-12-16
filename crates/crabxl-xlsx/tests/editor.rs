@@ -1348,9 +1348,9 @@ fn preserves_safe_modern_alternate_content_in_workbook_and_worksheet() {
     editor
         .upsert_value("Sheet", "C3".parse().unwrap(), Value::Integer(99))
         .unwrap();
-    editor
-        .set_sheet_views("Sheet", crabxl_core::SheetViews::default())
-        .unwrap();
+    let mut views = editor.sheet_views("Sheet").unwrap();
+    views.views[0].zoom_scale = Some(150);
+    editor.set_sheet_views("Sheet", views.clone()).unwrap();
     let (output, _) = editor
         .save(Cursor::new(Vec::new()), SaveOptions::default())
         .unwrap();
@@ -1370,9 +1370,7 @@ fn preserves_safe_modern_alternate_content_in_workbook_and_worksheet() {
         );
     bad.insert("xl/worksheets/sheet1.xml".into(), ws_bad.into_bytes());
     let mut editor = WorkbookEditor::new(Cursor::new(packed(&bad))).unwrap();
-    editor
-        .set_sheet_views("Sheet", crabxl_core::SheetViews::default())
-        .unwrap();
+    editor.set_sheet_views("Sheet", views).unwrap();
     let err = editor
         .save(Cursor::new(Vec::new()), SaveOptions::default())
         .unwrap_err();
