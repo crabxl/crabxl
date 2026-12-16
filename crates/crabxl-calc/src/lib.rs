@@ -6,8 +6,8 @@
 //! names one by one, for workbooks that are not a [`Workbook`] model.
 //! [`CalcOptions`] sets threads and iterative calculation.
 use crabxl_core::{
-    Cell, CellAddress, CellError, CellRange, CellValue, DateEpoch, Error, ErrorKind, FormulaType,
-    Result, SheetId, Workbook, XmlElement,
+    Cell, CellAddress, CellError, CellRange, CellValue, DateEpoch, Error, ErrorKind, Formula,
+    FormulaType, Result, SheetId, StyleId, Workbook, XmlElement,
     features::{DefinedName, Table},
 };
 use formualizer_common::{DateSystem, ExcelError, ExcelErrorKind, LiteralValue};
@@ -193,11 +193,43 @@ fn cached(value: LiteralValue) -> Option<CellValue> {
 }
 
 /// A formula cell: its sheet position, address and, unless it is not
-/// calculated, its expression.
+/// calculated, its expression. An array formula also has the range it fills.
 struct Pending {
     sheet: usize,
     address: CellAddress,
     expression: Option<Box<str>>,
+    array: Option<CellRange>,
+}
+
+/// The range a legacy array formula at `address` fills: its stored range, or
+/// its own cell. None for a dynamic array formula, which Excel marks with
+/// cell metadata, and for a range that does not start at the formula.
+fn legacy_array(formula: &Formula, address: CellAddress) -> Option<CellRange> {
+    let metadata = formula.metadata();
+    if metadata
+        .and_then(|metadata| metadata.annotations.as_ref())
+        .is_some_and(|annotations| annotations.cell_metadata.is_some())
+    {
+        return None;
+    }
+    let range = match metadata.and_then(|metadata| metadata.reference.as_ref()) {
+        Some(reference) => reference.range().ok()?,
+        None => CellRange {
+            start: address,
+            end: address,
+        },
+    };
+    (range.start == address).then_some(range)
+}
+
+/// The cells of `range` other than its top-left one, in one-based engine
+/// coordinates.
+fn covered(range: CellRange) -> impl Iterator<Item = (u32, u32)> {
+    let (first_row, first_column) = position(range.start);
+    let (last_row, last_column) = position(range.end);
+    (first_row..=last_row)
+        .flat_map(move |row| (first_column..=last_column).map(move |column| (row, column)))
+        .skip(1)
 }
 
 /// One calculation. Add sheets, then their cells, tables and names, then
@@ -252,8 +284,10 @@ impl Calculation {
         Ok(self.sheets.len() - 1)
     }
 
-    /// Add one stored cell of a sheet. Array and data-table formulas are not
-    /// calculated; their cells take part with no value and get no result.
+    /// Add one stored cell of a sheet. A legacy array formula fills the range
+    /// it is stored with, and [`run`](Self::run) returns a value for each of
+    /// its cells. Dynamic array and data-table formulas are not calculated;
+    /// their cells take part with no value and get no result.
     pub fn add_cell(&mut self, sheet: usize, cell: &Cell) -> Result<()> {
         let values = self
             .values
@@ -264,14 +298,19 @@ impl Calculation {
             value => value,
         };
         if let CellValue::Formula(formula) = value {
-            let calculated = !matches!(
-                formula.formula_type(),
-                FormulaType::Array | FormulaType::DataTable
-            );
+            let (calculated, array) = match formula.formula_type() {
+                FormulaType::Normal | FormulaType::Shared { .. } => (true, None),
+                FormulaType::Array => match legacy_array(formula, cell.address) {
+                    Some(range) => (true, Some(range)),
+                    None => (false, None),
+                },
+                FormulaType::DataTable => (false, None),
+            };
             self.formulas.push(Pending {
                 sheet,
                 address: cell.address,
                 expression: calculated.then(|| formula.expression().into()),
+                array,
             });
         } else if let Some(value) = literal(value)? {
             values.insert(
@@ -324,6 +363,9 @@ impl Calculation {
 
     /// Calculate. Calls `result` with each formula's sheet position, address
     /// and cached value; None means the formula has no result XLSX can store.
+    /// After an array formula with a result, it also calls `result` with the
+    /// other cells the formula fills and their new values; values stored in
+    /// those cells before are ignored, as Excel replaces them.
     pub fn run(
         mut self,
         mut result: impl FnMut(usize, CellAddress, Option<CellValue>) -> Result<()>,
@@ -337,6 +379,22 @@ impl Calculation {
                 result(formula.sheet, formula.address, None)?;
             }
             return Ok(());
+        }
+        let arrays = self
+            .formulas
+            .iter()
+            .filter(|formula| formula.expression.is_some())
+            .filter_map(|formula| Some((formula.sheet, formula.array?)));
+        let mut fixed = false;
+        for (sheet, range) in arrays {
+            fixed = true;
+            for cell in covered(range) {
+                self.values[sheet].remove(&cell);
+            }
+        }
+        if fixed {
+            // The engine calculates fixed arrays only cell by cell.
+            self.engine.engine_mut().config.family_execution = false;
         }
         for (name, values) in self.sheets.iter().zip(std::mem::take(&mut self.values)) {
             if !values.is_empty() {
@@ -378,14 +436,17 @@ impl Calculation {
             .iter()
             .map(|formula| {
                 let (row, column) = position(formula.address);
+                let sheet = &self.sheets[formula.sheet];
                 formula.expression.as_ref().is_some_and(|expression| {
                     self.engine
-                        .set_formula(
-                            &self.sheets[formula.sheet],
-                            row,
-                            column,
-                            &format!("={expression}"),
-                        )
+                        .set_formula(sheet, row, column, &format!("={expression}"))
+                        .is_ok()
+                }) && formula.array.is_none_or(|range| {
+                    let rows = range.end.row.get() - range.start.row.get() + 1;
+                    let columns = range.end.column.get() - range.start.column.get() + 1;
+                    self.engine
+                        .engine_mut()
+                        .declare_fixed_array_formula(sheet, row, column, rows, columns)
                         .is_ok()
                 })
             })
@@ -400,7 +461,19 @@ impl Calculation {
                 })
                 .flatten()
                 .and_then(cached);
+            let filled = value.is_some();
             result(formula.sheet, formula.address, value)?;
+            let Some(range) = formula.array.filter(|_| filled) else {
+                continue;
+            };
+            for (row, column) in covered(range) {
+                let value = self
+                    .engine
+                    .get_value(&self.sheets[formula.sheet], row, column)
+                    .and_then(cached);
+                let address = CellAddress::new(row - 1, column - 1)?;
+                result(formula.sheet, address, value)?;
+            }
         }
         Ok(())
     }
@@ -456,16 +529,27 @@ pub fn calculate_with(book: &mut Workbook, options: &CalcOptions) -> Result<Calc
     })?;
     let mut stats = CalcStats::default();
     for (position, address, value) in results {
-        let Some(mut cell) = book.sheet(ids[position])?.get(address).cloned() else {
-            continue;
-        };
+        let mut cell = book
+            .sheet(ids[position])?
+            .get(address)
+            .cloned()
+            .unwrap_or(Cell {
+                address,
+                value: CellValue::Empty,
+                style: StyleId::new(0),
+            });
         let formula = match &mut cell.value {
             CellValue::Formula(formula) => formula,
             CellValue::Annotated(annotated) => match annotated.value.unannotated_mut() {
                 CellValue::Formula(formula) => formula,
                 _ => continue,
             },
-            _ => continue,
+            // A cell an array formula fills.
+            _ => {
+                cell.value = value.unwrap_or(CellValue::Empty);
+                book.sheet_mut(ids[position])?.set(cell)?;
+                continue;
+            }
         };
         if value.is_some() {
             stats.calculated += 1;
@@ -482,7 +566,9 @@ pub fn calculate_with(book: &mut Workbook, options: &CalcOptions) -> Result<Calc
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crabxl_core::{Formula, StyleId, WorkbookFeatures, WorkbookLimits};
+    use crabxl_core::{
+        FormulaAnnotations, FormulaMetadata, FormulaReference, WorkbookFeatures, WorkbookLimits,
+    };
 
     fn set(book: &mut Workbook, id: SheetId, address: &str, value: CellValue) {
         let address: CellAddress = address.parse().unwrap();
@@ -676,5 +762,99 @@ mod tests {
         Iteration::apply_to(None, &mut properties);
         assert_eq!(properties.attributes.len(), 1);
         assert_eq!(Iteration::from_calc_properties(&properties), None);
+    }
+
+    fn array(expression: &str, range: &str) -> CellValue {
+        let metadata = FormulaMetadata {
+            kind: FormulaType::Array,
+            reference: Some(FormulaReference::from_xml(range).unwrap()),
+            ..FormulaMetadata::default()
+        };
+        CellValue::Formula(Box::new(
+            Formula::with_metadata(expression, None, metadata).unwrap(),
+        ))
+    }
+
+    fn value(book: &Workbook, id: SheetId, address: &str) -> Option<CellValue> {
+        let address: CellAddress = address.parse().unwrap();
+        book.sheet(id)
+            .unwrap()
+            .get(address)
+            .map(|cell| cell.value.clone())
+    }
+
+    fn error(code: &str) -> CellValue {
+        CellValue::Error(Box::new(CellError::new(code)))
+    }
+
+    #[test]
+    fn array_formulas_fill_their_range_and_feed_dependents() {
+        let mut book = Workbook::new(WorkbookLimits::default()).unwrap();
+        let id = book.create_sheet("Arrays").unwrap();
+        for row in 1..=3 {
+            set(&mut book, id, &format!("B{row}"), CellValue::Integer(row));
+            set(&mut book, id, &format!("C{row}"), CellValue::Integer(10));
+        }
+        set(&mut book, id, "A1", array("B1:B3*2", "A1:A3"));
+        // Stale results, which the calculation replaces.
+        set(&mut book, id, "A2", CellValue::Integer(99));
+        set(&mut book, id, "A3", CellValue::Integer(99));
+        set(&mut book, id, "D1", formula("SUM(A1:A3)"));
+        // A single-cell array formula that sums products.
+        set(&mut book, id, "E1", array("SUM(B1:B3*C1:C3)", "E1"));
+        // A range larger than the result gets #N/A in the extra cells.
+        set(&mut book, id, "F1", array("B1:B2", "F1:F3"));
+        // A scalar fills the whole range.
+        set(&mut book, id, "G1", array("7", "G1:H2"));
+
+        let stats = calculate(&mut book, 1).unwrap();
+
+        assert_eq!((stats.calculated, stats.skipped), (5, 0));
+        assert_eq!(cache(&book, id, "A1"), Some(CellValue::Number(2.0)));
+        assert_eq!(value(&book, id, "A2"), Some(CellValue::Number(4.0)));
+        assert_eq!(value(&book, id, "A3"), Some(CellValue::Number(6.0)));
+        assert_eq!(cache(&book, id, "D1"), Some(CellValue::Number(12.0)));
+        assert_eq!(cache(&book, id, "E1"), Some(CellValue::Number(60.0)));
+        assert_eq!(cache(&book, id, "F1"), Some(CellValue::Number(1.0)));
+        assert_eq!(value(&book, id, "F2"), Some(CellValue::Number(2.0)));
+        assert_eq!(value(&book, id, "F3"), Some(error("#N/A")));
+        assert_eq!(cache(&book, id, "G1"), Some(CellValue::Number(7.0)));
+        for address in ["G2", "H1", "H2"] {
+            assert_eq!(value(&book, id, address), Some(CellValue::Number(7.0)));
+        }
+    }
+
+    #[test]
+    fn a_single_cell_array_formula_keeps_its_top_left_value() {
+        let mut book = Workbook::new(WorkbookLimits::default()).unwrap();
+        let id = book.create_sheet("Arrays").unwrap();
+        set(&mut book, id, "A1", array("ROW(1:3)", "A1"));
+        set(&mut book, id, "B1", formula("SUM(A1:A3)"));
+        calculate(&mut book, 1).unwrap();
+        // A legacy array formula does not spill over its neighbours.
+        assert_eq!(cache(&book, id, "A1"), Some(CellValue::Number(1.0)));
+        assert_eq!(value(&book, id, "A2"), None);
+        assert_eq!(cache(&book, id, "B1"), Some(CellValue::Number(1.0)));
+    }
+
+    #[test]
+    fn dynamic_array_formulas_are_not_calculated_yet() {
+        let mut book = Workbook::new(WorkbookLimits::default()).unwrap();
+        let id = book.create_sheet("Arrays").unwrap();
+        let metadata = FormulaMetadata {
+            kind: FormulaType::Array,
+            reference: Some(FormulaReference::from_xml("A1:A2").unwrap()),
+            annotations: Some(Box::new(FormulaAnnotations {
+                cell_metadata: Some("1".into()),
+                value_metadata: None,
+            })),
+            ..FormulaMetadata::default()
+        };
+        let dynamic = Formula::with_metadata("SEQUENCE(2)", None, metadata).unwrap();
+        set(&mut book, id, "A1", CellValue::Formula(Box::new(dynamic)));
+        set(&mut book, id, "A2", CellValue::Integer(2));
+        let stats = calculate(&mut book, 1).unwrap();
+        assert_eq!((stats.calculated, stats.skipped), (0, 1));
+        assert_eq!(value(&book, id, "A2"), Some(CellValue::Integer(2)));
     }
 }

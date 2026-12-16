@@ -115,8 +115,9 @@ crabxl = { version = "0.4.3", features = ["calc"] }
 
 `Workbook::calculate` stores each result as the formula's cached value, so
 programs that do not calculate formulas, such as pandas, see current results.
-Call it right before you save. Array and data-table formulas are not
-calculated.
+Call it right before you save. A legacy array formula (entered with
+Ctrl+Shift+Enter) fills its whole range, as in Excel. Dynamic array and
+data-table formulas are not calculated.
 
 A formula in a circular reference gets no result unless iterative
 calculation is on. `Workbook::set_iteration` turns it on in the file, as

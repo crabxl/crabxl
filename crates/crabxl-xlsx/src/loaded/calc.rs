@@ -10,7 +10,9 @@ use std::{
 impl<R: Read + Seek> LoadedWorkbook<R> {
     /// Calculate every formula and store each result as its cached value, so
     /// readers that do not calculate see current results. A formula without
-    /// a result, such as an array formula, loses its old cached value.
+    /// a result, such as a dynamic array formula, loses its old cached value.
+    /// A legacy array formula also stores its results in the other cells of
+    /// its range.
     ///
     /// Call this right before saving: the next save keeps the new cached
     /// values, and edits made in between leave them out of date.
@@ -69,9 +71,13 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                     .charged_bytes()
                     .saturating_add(self.mapping_bytes())
                     .saturating_add(self.package_extra_bytes());
+                let mut read = self.options.read.clone();
+                // Cell metadata tells dynamic array formulas from legacy ones.
+                read.cell_metadata_policy =
+                    crabxl_core::CellMetadataReadPolicy::RetainAllReferences;
                 let mut rows = self.editor.book.rows_with_catalog_allowance(
                     &name,
-                    self.options.read.clone(),
+                    read,
                     Some(maximum),
                     self.bank.style_catalog(),
                     retained,
@@ -104,6 +110,9 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         let ids: Vec<_> = self.sheets.iter().map(|sheet| sheet.id).collect();
         for (position, address, cached) in results {
             let Some(mut value) = formulas.remove(&(position, address)) else {
+                // A cell an array formula fills.
+                let value = cached.unwrap_or(CellValue::Empty);
+                self.edit_value(ids[position], address, value, true)?;
                 continue;
             };
             let CellValue::Formula(formula) = value.unannotated_mut() else {

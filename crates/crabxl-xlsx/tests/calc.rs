@@ -102,3 +102,71 @@ fn saved_formulas_carry_their_calculated_results() {
     assert_eq!(values["Lazy!C1"], CellValue::Empty);
     assert_eq!(values["Model!C1"], CellValue::Empty);
 }
+
+#[test]
+fn array_formulas_store_results_across_their_range() {
+    use crabxl_core::{FormulaMetadata, FormulaReference, FormulaType};
+    let array = |expression: &str, range: &str| {
+        let metadata = FormulaMetadata {
+            kind: FormulaType::Array,
+            reference: Some(FormulaReference::from_xml(range).unwrap()),
+            ..FormulaMetadata::default()
+        };
+        CellValue::Formula(Box::new(
+            Formula::with_metadata(expression, Some(CellValue::Integer(999)), metadata).unwrap(),
+        ))
+    };
+    let mut writer = WorkbookWriter::new(Default::default()).unwrap();
+    for name in ["Lazy", "Model"] {
+        writer.start_sheet(name).unwrap();
+        for row in 0..2 {
+            let cells = if row == 0 {
+                vec![
+                    cell("A1", CellValue::Integer(2)),
+                    cell("B1", array("A1:A2*10", "B1:B2")),
+                    cell("C1", stale("SUM(B1:B2)")),
+                ]
+            } else {
+                vec![
+                    cell("A2", CellValue::Integer(3)),
+                    cell("B2", CellValue::Integer(999)),
+                ]
+            };
+            writer
+                .write_row(&Row {
+                    index: RowIndex::new(row).unwrap(),
+                    cells,
+                })
+                .unwrap();
+        }
+    }
+    let source = writer.finish(Cursor::new(Vec::new())).unwrap().into_inner();
+    let mut book =
+        LoadedWorkbook::with_options(Cursor::new(source), LoadOptions::default()).unwrap();
+    let model = book.sheet_id("Model").unwrap();
+    book.set_value(model, at("A2"), CellValue::Integer(4))
+        .unwrap();
+
+    let stats = book.calculate().unwrap();
+    let (output, _) = book
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    let output = output.into_inner();
+    let mut reader = WorkbookReader::new(Cursor::new(output.clone())).unwrap();
+    let row = reader.rows("Lazy").unwrap().next_row().unwrap().unwrap();
+    let CellValue::Formula(formula) = &row.cells[1].value else {
+        panic!("not a formula: {:?}", row.cells[1].value);
+    };
+    assert_eq!(formula.formula_type(), FormulaType::Array);
+    let values = cached(output);
+
+    assert_eq!((stats.calculated, stats.skipped), (4, 0));
+    for (sheet, last) in [("Lazy", 30.0), ("Model", 40.0)] {
+        assert_eq!(values[&format!("{sheet}!B1")], CellValue::Number(20.0));
+        assert_eq!(values[&format!("{sheet}!B2")], CellValue::Number(last));
+        assert_eq!(
+            values[&format!("{sheet}!C1")],
+            CellValue::Number(20.0 + last)
+        );
+    }
+}
