@@ -2,7 +2,7 @@
 
 use crate::features::{
     Chart, ConditionalFormat, DataValidation, Hyperlink, Image, Margins, Note, Orientation,
-    PageSetup, PlacedImage, Table,
+    PageSetup, PlacedImage, SheetViews, Table,
 };
 use crate::reference::{CellRef, IntoCellRef, IntoRange, IntoSpan, RangeRef, Span};
 use crate::row::{FromRow, Grid, IntoRow};
@@ -378,6 +378,23 @@ impl<'a> Worksheet<'a> {
             .row(RowIndex::new(span.start)?)
             .and_then(|row| row.hidden)
             .unwrap_or(false))
+    }
+    /// Read the worksheet's display views without loading its cells.
+    pub fn sheet_views(&mut self) -> Result<SheetViews> {
+        self.book
+            .engine
+            .sheet_views(self.id)
+            .map_err(|error| self.context(error))
+    }
+    /// Replace the worksheet's display views, including panes and selections.
+    ///
+    /// This does not change cell contents or printing settings. By default,
+    /// saving fails if the replacement would discard unsupported view metadata.
+    pub fn set_sheet_views(&mut self, views: SheetViews) -> Result<()> {
+        self.book
+            .engine
+            .set_sheet_views(self.id, views)
+            .map_err(|error| self.context(error))
     }
     /// Freeze the rows above and the columns left of a cell. `"A2"` freezes
     /// the first row; `"B1"` the first column.

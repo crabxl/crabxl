@@ -176,6 +176,54 @@ fn styles_layout_and_merges() {
 }
 
 #[test]
+fn worksheet_views_round_trip_and_preserve_cells() {
+    use crabxl::features::{Pane, PanePosition, PaneState, Selection, ViewMode};
+
+    let mut book = Workbook::new().unwrap();
+    let mut sheet = book.add_worksheet("Report").unwrap();
+    sheet.set_value("B3", 42).unwrap();
+    let mut views = sheet.sheet_views().unwrap();
+    let view = &mut views.views[0];
+    view.show_grid_lines = Some(false);
+    view.mode = Some(ViewMode::PageLayout);
+    view.zoom_scale = Some(125);
+    view.pane = Some(Box::new(Pane {
+        y_split: Some(2.0),
+        top_left_cell: Some("A3".into()),
+        active_pane: PanePosition::BottomLeft,
+        state: PaneState::Frozen,
+        ..Pane::default()
+    }));
+    view.selections = vec![Selection {
+        pane: Some(PanePosition::BottomLeft),
+        active_cell: Some("B3".into()),
+        ranges: Some("B3:C4".into()),
+        ..Selection::default()
+    }];
+    sheet.set_sheet_views(views.clone()).unwrap();
+
+    let mut book = reopen(&mut book);
+    let mut sheet = book.worksheet("Report").unwrap();
+    assert_eq!(sheet.sheet_views().unwrap(), views);
+    assert_eq!(sheet.frozen_panes().unwrap(), Some("A3".parse().unwrap()));
+
+    views.views[0].zoom_scale = Some(80);
+    sheet.set_sheet_views(views.clone()).unwrap();
+    assert_eq!(sheet.sheet_views().unwrap(), views);
+    let mut invalid = views.clone();
+    invalid.views[0].pane.as_mut().unwrap().x_split = Some(f64::NAN);
+    let error = sheet.set_sheet_views(invalid).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.sheet(), Some("Report"));
+    assert_eq!(sheet.sheet_views().unwrap(), views);
+
+    let mut book = reopen(&mut book);
+    let mut sheet = book.worksheet("Report").unwrap();
+    assert_eq!(sheet.sheet_views().unwrap(), views);
+    assert_eq!(sheet.value("B3").unwrap(), 42.into());
+}
+
+#[test]
 fn objects_round_trip() {
     let mut book = Workbook::new().unwrap();
     let mut sheet = book.add_worksheet("Sales").unwrap();

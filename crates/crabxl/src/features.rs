@@ -1,5 +1,5 @@
 //! Tables, data validation, conditional formats, charts, page setup, notes,
-//! hyperlinks, defined names and images.
+//! hyperlinks, defined names, images and worksheet views.
 //!
 //! Each type here is a plain value. Build it, then add it to a worksheet or
 //! workbook. Reading returns the same types.
@@ -9,6 +9,7 @@ use crate::style::PartialStyle;
 use crate::value::Temporal;
 use crate::{Error, ErrorKind, Result};
 use crabxl_core::features as core;
+pub use crabxl_core::{Pane, PanePosition, PaneState, Selection, SheetView, SheetViews, ViewMode};
 
 /// A comparison for data validation and conditional formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

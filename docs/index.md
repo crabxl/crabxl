@@ -48,6 +48,23 @@ After the insert, the formula in `D3` reads `B3+C3`. Inserting or deleting
 rows or columns updates every reference to the moved cells. References into
 deleted cells become `#REF!`.
 
+### Worksheet views
+
+Use `Worksheet::sheet_views` to read display settings without loading cells.
+Change the views you want and pass the result to `Worksheet::set_sheet_views`.
+
+```rust
+let mut views = sheet.sheet_views()?;
+if let Some(view) = views.views.first_mut() {
+    view.show_grid_lines = Some(false);
+    view.zoom_scale = Some(125);
+}
+sheet.set_sheet_views(views)?;
+```
+
+This leaves cell contents and printing settings unchanged. Use
+`Worksheet::freeze_panes` if you only need to freeze rows or columns.
+
 ## Values
 
 A cell holds a `Value` and, optionally, a `Formula`. For a formula cell, the
