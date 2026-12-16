@@ -46,6 +46,7 @@ impl StyleRegistry {
                 .iter()
                 .map(|v| v.name.len())
                 .sum::<usize>()
+            + catalog.ext_list.as_ref().map_or(0, |v| v.len())
             + catalog
                 .unmodeled_sections
                 .iter()

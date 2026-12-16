@@ -211,15 +211,27 @@ fn read_impl<B: BufRead>(
                     b"colors" => 7,
                     b"dxfs" => 8,
                     b"tableStyles" => 9,
-                    _ => 10,
+                    b"extLst" => 10,
+                    _ => 11,
                 };
-                if number != 10 {
+                if number != 11 {
                     if seen & (1 << number) != 0 {
                         return Err(invalid("Duplicate style section"));
                     }
                     seen |= 1 << number;
                 }
                 if number == 10 {
+                    let open = e.into_owned();
+                    let raw = crate::features::read_raw(&mut xml, &open, 2)?;
+                    budget.used = budget
+                        .used
+                        .checked_add(raw.len())
+                        .filter(|n| *n <= budget.maximum)
+                        .ok_or_else(|| limit("Retained style catalog exceeds byte limit"))?;
+                    result.ext_list = Some(raw);
+                    continue;
+                }
+                if number == 11 {
                     let name = String::from_utf8(section)
                         .map_err(|_| invalid("Invalid style section name"))?
                         .into_boxed_str();

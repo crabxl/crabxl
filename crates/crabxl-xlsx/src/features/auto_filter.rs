@@ -452,7 +452,7 @@ pub(crate) fn write_auto_filter(
 ) -> io::Result<()> {
     open(out, "autoFilter", uri)?;
     put_str(out, "ref", filter.ref_range.as_deref())?;
-    if filter.filter_column.is_empty() && filter.sort_state.is_none() {
+    if filter.filter_column.is_empty() && filter.sort_state.is_none() && filter.ext_list.is_none() {
         return out.write_all(b"/>");
     }
     out.write_all(b">")?;

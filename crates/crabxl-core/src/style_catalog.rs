@@ -158,6 +158,8 @@ pub struct StyleCatalog {
     pub differential_styles: Vec<crate::DifferentialStyle>,
     /// Optional explicit table/pivot style defaults and named definitions.
     pub table_styles: Option<Box<crate::TableStyleCatalog>>,
+    /// Raw `<extLst>` of `<styleSheet>`, kept unchanged so saves do not drop it.
+    pub ext_list: Option<Box<str>>,
     /// Known staged/unknown root sections retained by the original package,
     /// not silently represented as editable typed support.
     pub unmodeled_sections: Vec<Box<str>>,
@@ -433,6 +435,7 @@ impl StyleCatalog {
             + self.table_styles.as_ref().map_or(0, |v| {
                 size_of::<crate::TableStyleCatalog>() + v.heap_bytes()
             })
+            + self.ext_list.as_ref().map_or(0, |s| s.len())
             + self.unmodeled_sections.capacity() * size_of::<Box<str>>()
             + self
                 .unmodeled_sections

@@ -187,6 +187,9 @@ pub(crate) fn write_styles(
         }
         output.write_all(b"</colors>")?;
     }
+    if let Some(ext) = &catalog.ext_list {
+        output.write_all(ext.as_bytes())?;
+    }
     output.write_all(b"</styleSheet>")
 }
 
