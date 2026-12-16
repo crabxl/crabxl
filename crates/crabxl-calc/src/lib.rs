@@ -5,6 +5,8 @@
 //! being opened in Excel first. [`Calculation`] takes the cells, tables and
 //! names one by one, for workbooks that are not a [`Workbook`] model.
 //! [`CalcOptions`] sets threads and iterative calculation.
+//! [`Calculation::into_session`] keeps the calculated state, so that a
+//! [`Session`] recalculates only the formulas that cell edits affect.
 use crabxl_core::{
     Cell, CellAddress, CellError, CellRange, CellValue, DateEpoch, Error, ErrorKind, Formula,
     FormulaType, Result, SheetId, StyleId, Workbook, XmlElement,
@@ -15,8 +17,9 @@ use formualizer_eval::engine::{
     CycleConfig, FormulaParsePolicy, TemporalEgress,
     named_range::{NameScope, NamedDefinition},
 };
+use formualizer_eval::traits::VolatileLevel;
 use formualizer_workbook::{Workbook as Engine, WorkbookConfig, traits::CellData};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// What [`calculate`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -199,6 +202,8 @@ struct Pending {
     address: CellAddress,
     expression: Option<Box<str>>,
     array: Option<CellRange>,
+    /// The engine took the formula; set when the calculation starts.
+    accepted: bool,
 }
 
 /// The range a legacy array formula at `address` fills: its stored range, or
@@ -260,6 +265,8 @@ impl Calculation {
             config.eval.cycle = iteration.cycle();
         }
         config.eval.temporal_egress = TemporalEgress::Serial;
+        // RAND and RANDBETWEEN return new numbers on each recalculation.
+        config.eval.volatile_level = VolatileLevel::OnRecalc;
         // A malformed formula becomes an error value instead of failing all.
         config.eval.formula_parse_policy = FormulaParsePolicy::CoerceToError;
         config.eval.date_system = match epoch {
@@ -311,6 +318,7 @@ impl Calculation {
                 address: cell.address,
                 expression: calculated.then(|| formula.expression().into()),
                 array,
+                accepted: false,
             });
         } else if let Some(value) = literal(value)? {
             values.insert(
@@ -380,6 +388,46 @@ impl Calculation {
             }
             return Ok(());
         }
+        self.start()?;
+        for formula in &self.formulas {
+            for (address, value) in self.results(formula)? {
+                result(formula.sheet, address, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Calculate as [`run`](Self::run) does, and keep the calculated state,
+    /// so that [`Session::recalculate`] after cell edits calculates only the
+    /// formulas the edits affect.
+    pub fn into_session(
+        mut self,
+        mut result: impl FnMut(usize, CellAddress, Option<CellValue>) -> Result<()>,
+    ) -> Result<Session> {
+        self.start()?;
+        let mut results = HashMap::new();
+        let mut formulas = HashMap::with_capacity(self.formulas.len());
+        let mut arrays = Vec::new();
+        for formula in std::mem::take(&mut self.formulas) {
+            if let Some(range) = formula.array {
+                arrays.push((formula.sheet, range));
+            }
+            for (address, value) in self.results(&formula)? {
+                result(formula.sheet, address, value.clone())?;
+                results.insert((formula.sheet, address), value);
+            }
+            formulas.insert((formula.sheet, formula.address), formula);
+        }
+        Ok(Session {
+            calculation: self,
+            formulas,
+            arrays,
+            results,
+        })
+    }
+
+    /// Give the engine the cells, names and formulas, and calculate.
+    fn start(&mut self) -> Result<()> {
         let arrays = self
             .formulas
             .iter()
@@ -429,54 +477,174 @@ impl Calculation {
                 .engine_mut()
                 .define_name(&defined.name, definition, scope);
         }
-        // A formula the engine rejects, such as one that refers to itself or
-        // to another workbook, gets no result; the others still calculate.
-        let accepted: Vec<bool> = self
-            .formulas
-            .iter()
-            .map(|formula| {
-                let (row, column) = position(formula.address);
-                let sheet = &self.sheets[formula.sheet];
-                formula.expression.as_ref().is_some_and(|expression| {
-                    self.engine
-                        .set_formula(sheet, row, column, &format!("={expression}"))
-                        .is_ok()
-                }) && formula.array.is_none_or(|range| {
-                    let rows = range.end.row.get() - range.start.row.get() + 1;
-                    let columns = range.end.column.get() - range.start.column.get() + 1;
-                    self.engine
-                        .engine_mut()
-                        .declare_fixed_array_formula(sheet, row, column, rows, columns)
-                        .is_ok()
-                })
-            })
-            .collect();
+        let mut formulas = std::mem::take(&mut self.formulas);
+        for formula in &mut formulas {
+            formula.accepted = self.accept(formula);
+        }
+        self.formulas = formulas;
         self.engine.evaluate_all().map_err(failure)?;
-        for (formula, accepted) in self.formulas.iter().zip(accepted) {
-            let (row, column) = position(formula.address);
-            let value = accepted
-                .then(|| {
-                    self.engine
-                        .get_value(&self.sheets[formula.sheet], row, column)
-                })
-                .flatten()
-                .and_then(cached);
-            let filled = value.is_some();
-            result(formula.sheet, formula.address, value)?;
-            let Some(range) = formula.array.filter(|_| filled) else {
-                continue;
+        Ok(())
+    }
+
+    /// Give the engine a formula. A formula the engine rejects, such as one
+    /// that refers to itself or to another workbook, gets no result; the
+    /// others still calculate.
+    fn accept(&mut self, formula: &Pending) -> bool {
+        let (row, column) = position(formula.address);
+        let sheet = &self.sheets[formula.sheet];
+        formula.expression.as_ref().is_some_and(|expression| {
+            self.engine
+                .set_formula(sheet, row, column, &format!("={expression}"))
+                .is_ok()
+        }) && formula.array.is_none_or(|range| {
+            let rows = range.end.row.get() - range.start.row.get() + 1;
+            let columns = range.end.column.get() - range.start.column.get() + 1;
+            self.engine
+                .engine_mut()
+                .declare_fixed_array_formula(sheet, row, column, rows, columns)
+                .is_ok()
+        })
+    }
+
+    /// The calculated results of a formula: its own, then those of the other
+    /// cells of its array range when it has a result.
+    fn results(&self, formula: &Pending) -> Result<Vec<(CellAddress, Option<CellValue>)>> {
+        let sheet = &self.sheets[formula.sheet];
+        let (row, column) = position(formula.address);
+        let value = formula
+            .accepted
+            .then(|| self.engine.get_value(sheet, row, column))
+            .flatten()
+            .and_then(cached);
+        let range = formula.array.filter(|_| value.is_some());
+        let mut results = vec![(formula.address, value)];
+        for (row, column) in range.into_iter().flat_map(covered) {
+            let value = self.engine.get_value(sheet, row, column).and_then(cached);
+            results.push((CellAddress::new(row - 1, column - 1)?, value));
+        }
+        Ok(results)
+    }
+}
+
+/// A calculated workbook that keeps the engine's formula graph. Edit cells
+/// with [`set_cell`](Self::set_cell) and [`clear_cell`](Self::clear_cell),
+/// then [`recalculate`](Self::recalculate): only the formulas that depend on
+/// the edits, and volatile ones such as `NOW`, are calculated again.
+///
+/// Structural edits, such as inserting rows, renaming sheets or changing
+/// names or tables, need a new [`Calculation`].
+pub struct Session {
+    calculation: Calculation,
+    formulas: HashMap<(usize, CellAddress), Pending>,
+    /// The ranges of legacy array formulas, whose cells cannot be edited.
+    arrays: Vec<(usize, CellRange)>,
+    /// The last reported result of each formula and array-filled cell.
+    results: HashMap<(usize, CellAddress), Option<CellValue>>,
+}
+
+impl Session {
+    /// Replace the value or formula of a cell of the sheet at this position.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::SheetNotFound`] for an unknown position, and
+    /// [`ErrorKind::Unsupported`] for an array formula or a cell of a legacy
+    /// array formula's range, which need a new [`Calculation`].
+    pub fn set_cell(&mut self, sheet: usize, cell: &Cell) -> Result<()> {
+        let name = self.calculation.sheet_name(sheet)?;
+        if self
+            .arrays
+            .iter()
+            .any(|(at, range)| *at == sheet && range.contains(cell.address))
+        {
+            return Err(unsupported("A cell of an array formula's range"));
+        }
+        let value = match &cell.value {
+            CellValue::Annotated(annotated) => annotated.value.unannotated(),
+            value => value,
+        };
+        let (literal, expression) = match value {
+            CellValue::Formula(formula) => match formula.formula_type() {
+                FormulaType::Normal | FormulaType::Shared { .. } => {
+                    (LiteralValue::Empty, Some(Some(formula.expression().into())))
+                }
+                FormulaType::Array => return Err(unsupported("An array formula")),
+                FormulaType::DataTable => (LiteralValue::Empty, Some(None)),
+            },
+            value => (literal(value)?.unwrap_or(LiteralValue::Empty), None),
+        };
+        let key = (sheet, cell.address);
+        let (row, column) = position(cell.address);
+        // A formula the engine rejects then leaves no old formula behind.
+        self.calculation
+            .engine
+            .set_value(&name, row, column, literal)
+            .map_err(failure)?;
+        self.formulas.remove(&key);
+        self.results.remove(&key);
+        if let Some(expression) = expression {
+            let mut pending = Pending {
+                sheet,
+                address: cell.address,
+                expression,
+                array: None,
+                accepted: false,
             };
-            for (row, column) in covered(range) {
-                let value = self
-                    .engine
-                    .get_value(&self.sheets[formula.sheet], row, column)
-                    .and_then(cached);
-                let address = CellAddress::new(row - 1, column - 1)?;
-                result(formula.sheet, address, value)?;
-            }
+            pending.accepted = self.calculation.accept(&pending);
+            self.formulas.insert(key, pending);
         }
         Ok(())
     }
+
+    /// Clear the value or formula of a cell of the sheet at this position.
+    ///
+    /// # Errors
+    ///
+    /// As [`set_cell`](Self::set_cell).
+    pub fn clear_cell(&mut self, sheet: usize, address: CellAddress) -> Result<()> {
+        self.set_cell(
+            sheet,
+            &Cell {
+                address,
+                value: CellValue::Empty,
+                style: StyleId::new(0),
+            },
+        )
+    }
+
+    /// Calculate the formulas the edits since the last calculation affect,
+    /// and call `result` as [`Calculation::run`] does, for each formula or
+    /// array-filled cell whose result changed and each new formula, in row
+    /// order by sheet.
+    pub fn recalculate(
+        &mut self,
+        mut result: impl FnMut(usize, CellAddress, Option<CellValue>) -> Result<()>,
+    ) -> Result<()> {
+        self.calculation.engine.evaluate_all().map_err(failure)?;
+        let mut changed = Vec::new();
+        for formula in self.formulas.values() {
+            for (address, value) in self.calculation.results(formula)? {
+                let key = (formula.sheet, address);
+                if self.results.get(&key) != Some(&value) {
+                    changed.push((key, value));
+                }
+            }
+        }
+        changed
+            .sort_by_key(|((sheet, address), _)| (*sheet, address.row.get(), address.column.get()));
+        for (key, value) in changed {
+            result(key.0, key.1, value.clone())?;
+            self.results.insert(key, value);
+        }
+        Ok(())
+    }
+}
+
+fn unsupported(what: &str) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!("{what} cannot be edited in a calculation session"),
+    )
 }
 
 /// One-based engine coordinates.
@@ -856,5 +1024,37 @@ mod tests {
         let stats = calculate(&mut book, 1).unwrap();
         assert_eq!((stats.calculated, stats.skipped), (0, 1));
         assert_eq!(value(&book, id, "A2"), Some(CellValue::Integer(2)));
+    }
+
+    #[test]
+    fn a_session_calculates_only_what_edits_affect() {
+        let mut calculation = Calculation::new(DateEpoch::Windows1900, 1);
+        let sheet = calculation.add_sheet("Sheet1").unwrap();
+        for (at, value) in [
+            ("A1", CellValue::Integer(1)),
+            ("A2", formula("A1+1")),
+            ("A3", formula("A2+1")),
+            ("B1", CellValue::Integer(1)),
+            ("B2", formula("B1+1")),
+            ("B3", formula("B2+1")),
+            ("B4", formula("B3+1")),
+        ] {
+            let address = at.parse().unwrap();
+            let cell = Cell {
+                address,
+                value,
+                style: StyleId::new(0),
+            };
+            calculation.add_cell(sheet, &cell).unwrap();
+        }
+        let mut session = calculation.into_session(|_, _, _| Ok(())).unwrap();
+        let edit = Cell {
+            address: "A1".parse().unwrap(),
+            value: CellValue::Integer(5),
+            style: StyleId::new(0),
+        };
+        session.set_cell(sheet, &edit).unwrap();
+        let evaluated = session.calculation.engine.evaluate_all().unwrap();
+        assert_eq!(evaluated.computed_vertices, 2);
     }
 }
