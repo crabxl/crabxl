@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use crabxl_core::CellAddress;
 use crabxl_core::{CellValue, ReadOptions, RowIndex};
-use crabxl_xlsx::{WorkbookEditor, WorkbookReader};
+use crabxl_xlsx::{LoadedWorkbook, WorkbookEditor, WorkbookReader};
 use std::io::{Cursor, Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -18,11 +18,14 @@ fn book(sheet_data: &str) -> WorkbookReader<Cursor<Vec<u8>>> {
 
 /// A workbook with extra parts, each also listed in the workbook relationships.
 fn book_with(sheet_data: &str, extra: &[(&str, &str, String)]) -> WorkbookReader<Cursor<Vec<u8>>> {
-    WorkbookReader::new(Cursor::new(package(sheet_data, extra))).unwrap()
+    WorkbookReader::new(Cursor::new(package(sheet_data, extra, MERGES))).unwrap()
 }
 
-/// The bytes of a workbook with one sheet and the given extra parts.
-fn package(sheet_data: &str, extra: &[(&str, &str, String)]) -> Vec<u8> {
+const MERGES: &str = "<mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells>";
+
+/// The bytes of a workbook with one sheet, the XML after its sheet data and
+/// the given extra parts.
+fn package(sheet_data: &str, extra: &[(&str, &str, String)], tail: &str) -> Vec<u8> {
     let links: String = extra
         .iter()
         .enumerate()
@@ -38,7 +41,7 @@ fn package(sheet_data: &str, extra: &[(&str, &str, String)]) -> Vec<u8> {
         ("_rels/.rels", format!("<Relationships xmlns=\"{PKG}\"><Relationship Id=\"rId1\" Type=\"{REL}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")),
         ("xl/workbook.xml", format!("<workbook xmlns=\"{MAIN}\" xmlns:r=\"{REL}\"><sheets><sheet name=\"S\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>")),
         ("xl/_rels/workbook.xml.rels", format!("<Relationships xmlns=\"{PKG}\"><Relationship Id=\"rId1\" Type=\"{REL}/worksheet\" Target=\"worksheets/sheet1.xml\"/>{links}</Relationships>")),
-        ("xl/worksheets/sheet1.xml", format!("<worksheet xmlns=\"{MAIN}\"><sheetData>{sheet_data}</sheetData><mergeCells count=\"1\"><mergeCell ref=\"A1:B1\"/></mergeCells></worksheet>")),
+        ("xl/worksheets/sheet1.xml", format!("<worksheet xmlns=\"{MAIN}\"><sheetData>{sheet_data}</sheetData>{tail}</worksheet>")),
     ];
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default();
@@ -341,7 +344,7 @@ fn inline_strings_on_workers_read_like_the_event_reader() {
 /// Edit cells at the start, middle and end and past the last row, save, and
 /// read the result back.
 fn edited(sheet_data: &str) -> Vec<crabxl_core::Row> {
-    let mut editor = WorkbookEditor::new(Cursor::new(package(sheet_data, &[]))).unwrap();
+    let mut editor = WorkbookEditor::new(Cursor::new(package(sheet_data, &[], MERGES))).unwrap();
     for (address, value) in [
         ("A1", 100),
         ("B30000", 200),
@@ -390,4 +393,27 @@ fn edits_copy_untouched_rows_and_rewrite_edited_ones() {
     assert_edited(&edited(&xml), |row| {
         row.index.get() + 1 == middle && matches!(row.cells[0].value, CellValue::Formula(_))
     });
+}
+
+#[test]
+fn appends_go_after_the_last_row() {
+    let middle = ROWS / 2 + 7;
+    // Without and with a formula that hands the rest to the event reader,
+    // ending in empty rows.
+    for formula in [false, true] {
+        let xml = sheet(|n| match n {
+            _ if formula && n == middle => Some(format!(
+                "<row r=\"{n}\"><c r=\"A{n}\"><f>1+1</f><v>2</v></c></row>"
+            )),
+            ROWS => Some(format!("<row r=\"{n}\"/><row r=\"{}\"/>", n + 10)),
+            _ => None,
+        });
+        let mut book =
+            LoadedWorkbook::with_options(Cursor::new(package(&xml, &[], "")), Default::default())
+                .unwrap();
+        let id = book.sheet_id("S").unwrap();
+        let row = book.append(id, vec![CellValue::Integer(1)]).unwrap();
+        assert_eq!(row.get(), ROWS + 10, "formula: {formula}");
+        assert!(!book.is_materialized(id));
+    }
 }

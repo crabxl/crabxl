@@ -57,6 +57,7 @@ pub struct Rows<'a, R: Read + Seek> {
     part_size: u64,
     parallel: Option<parallel::Pipeline>,
     parallel_checked: bool,
+    rows_only: bool,
 }
 impl<'a, R: Read + Seek> Rows<'a, R> {
     pub(crate) fn new(
@@ -132,6 +133,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             part_size,
             parallel: None,
             parallel_checked: false,
+            rows_only: false,
             row_payload_bytes: 0,
             shared_strings,
             text_boxes: None,

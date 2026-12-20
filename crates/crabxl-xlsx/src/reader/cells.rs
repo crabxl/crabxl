@@ -11,16 +11,20 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             self.parallel_checked = true;
             if self.part_size >= super::parallel::MIN_PART_BYTES && self.xml.at_spreadsheet_depth(2)
             {
-                self.parallel = super::parallel::Pipeline::start(
-                    &self.options,
-                    self.capture_dimensions,
-                    &self.limits,
-                    self.styles.map(|styles| styles.imported.date_kinds.clone()),
-                    self.epoch,
-                    self.shared_strings
-                        .as_ref()
-                        .and_then(|strings| strings.table()),
-                );
+                self.parallel = if self.rows_only {
+                    Some(super::parallel::Pipeline::validator(&self.limits, true))
+                } else {
+                    super::parallel::Pipeline::start(
+                        &self.options,
+                        self.capture_dimensions,
+                        &self.limits,
+                        self.styles.map(|styles| styles.imported.date_kinds.clone()),
+                        self.epoch,
+                        self.shared_strings
+                            .as_ref()
+                            .and_then(|strings| strings.table()),
+                    )
+                };
             }
         }
         if self.parallel.is_some()

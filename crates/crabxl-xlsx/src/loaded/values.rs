@@ -230,6 +230,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 true,
             )?;
             rows.capture_merges();
+            rows.rows_only();
             rows.set_aggregate_retained(retained)?;
             let mut row = Row::new(RowIndex::new(0)?);
             let mut extent = 0;

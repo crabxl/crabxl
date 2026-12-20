@@ -20,6 +20,11 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
     pub fn capture_merges(&mut self) {
         self.capture_merges = true;
     }
+    /// Check cells without decoding them where rows are plain, so rows may
+    /// come back without their cells.
+    pub(crate) fn rows_only(&mut self) {
+        self.rows_only = true;
+    }
     /// Borrow captured declarations; complete results require full consumption.
     pub fn merge_ranges(&self) -> &[crabxl_core::CellRange] {
         &self.merge_ranges
