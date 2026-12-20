@@ -248,6 +248,9 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_created_feature_patch(&self, id: crabxl_core::SheetId) -> bool {
+        if self.feature_patches.is_empty() {
+            return false;
+        }
         self.membership.as_ref().is_some_and(|membership| {
             membership.created.values().any(|created| {
                 created.bank_id == Some(id)

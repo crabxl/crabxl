@@ -974,24 +974,7 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                         return Err(limit("Created worksheet exceeds part byte limit")
                             .with_part(&created.part));
                     }
-                    match archive {
-                        crate::loaded::created_spool::CreatedSpoolArchive::Memory(buf) => {
-                            let mut source =
-                                zip::ZipArchive::new(io::Cursor::new(buf)).map_err(|error| {
-                                    zip_error("Cannot open created worksheet spool", error)
-                                })?;
-                            zip.raw_copy_renamed(&mut source, 0, &created.part)?;
-                        }
-                        crate::loaded::created_spool::CreatedSpoolArchive::File(file) => {
-                            let reopened = file.reopen().map_err(|error| {
-                                io_error("Cannot reopen created worksheet spool", error)
-                            })?;
-                            let mut source = zip::ZipArchive::new(reopened).map_err(|error| {
-                                zip_error("Cannot open created worksheet spool", error)
-                            })?;
-                            zip.raw_copy_renamed(&mut source, 0, &created.part)?;
-                        }
-                    }
+                    zip.copy_created_spool(&archive, &created.part)?;
                     total += u128::from(bytes);
                     if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
                         return Err(limit("Created package uncompressed byte limit exceeded"));
@@ -1274,6 +1257,86 @@ impl<W: Write + Seek> SaveZip<W> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn copy_created_spool(
+        &mut self,
+        archive: &crate::loaded::created_spool::CreatedSpoolArchive<'_>,
+        name: &str,
+    ) -> Result<()> {
+        if let Self::Direct { zip, .. } = self {
+            let direct = zip
+                .as_mut()
+                .ok_or_else(|| invalid("Direct save archive is unavailable"))?;
+            match archive {
+                crate::loaded::created_spool::CreatedSpoolArchive::Memory(buf) => {
+                    if let Some((method, crc32, compressed, uncompressed, data_offset)) =
+                        parse_single_local_header(buf)
+                        && let Some(end) = data_offset.checked_add(compressed as usize)
+                        && end <= buf.len()
+                    {
+                        return direct
+                            .write_raw_bytes(
+                                name,
+                                method,
+                                crc32,
+                                uncompressed,
+                                &buf[data_offset..end],
+                            )
+                            .map_err(|error| {
+                                io_error("Cannot copy created worksheet spool", error)
+                                    .with_part(name)
+                            });
+                    }
+                }
+                crate::loaded::created_spool::CreatedSpoolArchive::File(file) => {
+                    let mut reopened = file.reopen().map_err(|error| {
+                        io_error("Cannot reopen created worksheet spool", error)
+                    })?;
+                    let mut header = [0u8; 30];
+                    if reopened.read_exact(&mut header).is_ok()
+                        && let Some((method, crc32, compressed, uncompressed, data_offset)) =
+                            parse_single_local_header(&header)
+                    {
+                        reopened
+                            .seek(io::SeekFrom::Start(data_offset as u64))
+                            .map_err(|error| {
+                                io_error("Cannot seek created worksheet spool", error)
+                                    .with_part(name)
+                            })?;
+                        return direct
+                            .write_raw_file(
+                                name,
+                                method,
+                                crc32,
+                                compressed,
+                                uncompressed,
+                                &mut reopened,
+                            )
+                            .map_err(|error| {
+                                io_error("Cannot copy created worksheet spool", error)
+                                    .with_part(name)
+                            });
+                    }
+                }
+            }
+        }
+        match archive {
+            crate::loaded::created_spool::CreatedSpoolArchive::Memory(buf) => {
+                let mut source = zip::ZipArchive::new(io::Cursor::new(buf))
+                    .map_err(|error| zip_error("Cannot open created worksheet spool", error))?;
+                self.raw_copy_renamed(&mut source, 0, name)
+            }
+            crate::loaded::created_spool::CreatedSpoolArchive::File(file) => {
+                let reopened = file
+                    .reopen()
+                    .map_err(|error| io_error("Cannot reopen created worksheet spool", error))?;
+                let mut source = zip::ZipArchive::new(reopened)
+                    .map_err(|error| zip_error("Cannot open created worksheet spool", error))?;
+                self.raw_copy_renamed(&mut source, 0, name)
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn raw_copy_renamed<R: Read + Seek>(
         &mut self,
         archive: &mut zip::ZipArchive<R>,
@@ -1440,4 +1503,35 @@ fn unsigned_relationships(bytes: &[u8]) -> Result<Vec<u8>> {
         buffer.clear();
     }
     Ok(writer.into_inner())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_single_local_header(header: &[u8]) -> Option<(u16, u32, u64, u64, usize)> {
+    if header.len() < 30 || header[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+        return None;
+    }
+    let flags = u16::from_le_bytes([header[6], header[7]]);
+    if (flags & 0x0008) != 0 {
+        return None;
+    }
+    let method = u16::from_le_bytes([header[8], header[9]]);
+    if method != 0 && method != 8 {
+        return None;
+    }
+    let crc32 = u32::from_le_bytes([header[14], header[15], header[16], header[17]]);
+    let compressed = u32::from_le_bytes([header[18], header[19], header[20], header[21]]);
+    let uncompressed = u32::from_le_bytes([header[22], header[23], header[24], header[25]]);
+    if compressed == u32::MAX || uncompressed == u32::MAX {
+        return None;
+    }
+    let name_len = usize::from(u16::from_le_bytes([header[26], header[27]]));
+    let extra_len = usize::from(u16::from_le_bytes([header[28], header[29]]));
+    let data_offset = 30usize.checked_add(name_len)?.checked_add(extra_len)?;
+    Some((
+        method,
+        crc32,
+        u64::from(compressed),
+        u64::from(uncompressed),
+        data_offset,
+    ))
 }

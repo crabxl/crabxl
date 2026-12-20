@@ -548,35 +548,49 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             }
         }
         let epoch = self.bank.epoch();
-        let encoding = crate::encode::ValueEncoding {
-            epoch,
-            iso_dates: false,
-            non_finite: crate::NonFiniteWritePolicy::Reject,
-            formula_attributes: crate::FormulaWritePolicy::default(),
-            date_styles: crabxl_core::TemporalStyleIds {
-                date: crabxl_core::StyleId::new(0),
-                datetime: crabxl_core::StyleId::new(0),
-                time: crabxl_core::StyleId::new(0),
-                duration: crabxl_core::StyleId::new(0),
-            },
-            invalidate_caches: false,
-            metadata_counts: None,
-        };
-        let styles = crate::encode::StyleContext::Catalog(self.bank.style_catalog());
         let limits = self.options.resources;
-        let total_cells = self.total_cell_count();
+        let single_sheet = self.sheets.len() == 1;
+        let total_cells = if single_sheet {
+            0
+        } else {
+            self.total_cell_count()
+        };
         let sheet_max_cells = self.options.workbook.sheet.max_cells;
         let workbook_max_cells = self.options.workbook.max_cells;
+        let styles = crate::encode::StyleContext::Catalog(self.bank.style_catalog());
         let Some(spool) = self.sheets[index].created_spool.as_mut() else {
             return Err(Error::new(
                 ErrorKind::InvalidState,
                 "Created worksheet spool is unavailable",
             ));
         };
+        let total_cells = if single_sheet {
+            spool.cell_count()
+        } else {
+            total_cells
+        };
         let max_new_cells = sheet_max_cells
             .saturating_sub(spool.cell_count())
             .min(workbook_max_cells.saturating_sub(total_cells));
         let date_styles = *spool.date_styles();
+        let encoding = crate::encode::ValueEncoding {
+            epoch,
+            iso_dates: false,
+            non_finite: crate::NonFiniteWritePolicy::Reject,
+            formula_attributes: crate::FormulaWritePolicy::default(),
+            date_styles: crabxl_core::TemporalStyleIds {
+                date: date_styles[crabxl_core::DateKind::Date as usize]
+                    .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+                datetime: date_styles[crabxl_core::DateKind::DateTime as usize]
+                    .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+                time: date_styles[crabxl_core::DateKind::Time as usize]
+                    .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+                duration: date_styles[crabxl_core::DateKind::Duration as usize]
+                    .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+            },
+            invalidate_caches: false,
+            metadata_counts: None,
+        };
         let row = spool.append_row_with(styles, encoding, limits, max_new_cells, |cells| {
             for value in values {
                 match value {
@@ -596,7 +610,9 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             }
             Ok(())
         })?;
-        self.editor.created_values_dirty(id);
+        if row.get() == 0 {
+            self.editor.created_values_dirty(id);
+        }
         Ok(Some(row))
     }
 
@@ -638,35 +654,49 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         };
         loop {
             let epoch = self.bank.epoch();
-            let encoding = crate::encode::ValueEncoding {
-                epoch,
-                iso_dates: false,
-                non_finite: crate::NonFiniteWritePolicy::Reject,
-                formula_attributes: crate::FormulaWritePolicy::default(),
-                date_styles: crabxl_core::TemporalStyleIds {
-                    date: crabxl_core::StyleId::new(0),
-                    datetime: crabxl_core::StyleId::new(0),
-                    time: crabxl_core::StyleId::new(0),
-                    duration: crabxl_core::StyleId::new(0),
-                },
-                invalidate_caches: false,
-                metadata_counts: None,
-            };
-            let styles = crate::encode::StyleContext::Catalog(self.bank.style_catalog());
             let limits = self.options.resources;
-            let total_cells = self.total_cell_count();
+            let single_sheet = self.sheets.len() == 1;
+            let total_cells = if single_sheet {
+                0
+            } else {
+                self.total_cell_count()
+            };
             let sheet_max_cells = self.options.workbook.sheet.max_cells;
             let workbook_max_cells = self.options.workbook.max_cells;
+            let styles = crate::encode::StyleContext::Catalog(self.bank.style_catalog());
             let Some(spool) = self.sheets[index].created_spool.as_mut() else {
                 return Err(Error::new(
                     ErrorKind::InvalidState,
                     "Created worksheet spool is unavailable",
                 ));
             };
+            let total_cells = if single_sheet {
+                spool.cell_count()
+            } else {
+                total_cells
+            };
             let max_new_cells = sheet_max_cells
                 .saturating_sub(spool.cell_count())
                 .min(workbook_max_cells.saturating_sub(total_cells));
             let date_styles = *spool.date_styles();
+            let encoding = crate::encode::ValueEncoding {
+                epoch,
+                iso_dates: false,
+                non_finite: crate::NonFiniteWritePolicy::Reject,
+                formula_attributes: crate::FormulaWritePolicy::default(),
+                date_styles: crabxl_core::TemporalStyleIds {
+                    date: date_styles[crabxl_core::DateKind::Date as usize]
+                        .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+                    datetime: date_styles[crabxl_core::DateKind::DateTime as usize]
+                        .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+                    time: date_styles[crabxl_core::DateKind::Time as usize]
+                        .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+                    duration: date_styles[crabxl_core::DateKind::Duration as usize]
+                        .unwrap_or_else(|| crabxl_core::StyleId::new(0)),
+                },
+                invalidate_caches: false,
+                metadata_counts: None,
+            };
             let row_number = spool.next_row();
             let mut missing = None;
             let result = spool.append_row_with(styles, encoding, limits, max_new_cells, |cells| {
@@ -674,7 +704,9 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             });
             match result {
                 Ok(row) => {
-                    self.editor.created_values_dirty(id);
+                    if row_number == 0 {
+                        self.editor.created_values_dirty(id);
+                    }
                     return Ok(Some(row));
                 }
                 Err(_) if let Some(kind) = missing => {

@@ -1568,21 +1568,28 @@ impl<'a> RowCells<'a> {
                 return self.write_plain(Plain::Date(date), 0);
             }
             if style_id != 0 {
-                let date_formatted = if date.kind() == crabxl_core::DateKind::Duration {
-                    true
-                } else if let Some((id, ok)) = self.cached_date_style
-                    && id == style_id
-                {
-                    ok
-                } else {
-                    let ok = self
-                        .styles
-                        .number_format(style_id)
-                        .and_then(crabxl_core::classify_number_format)
-                        .is_some();
-                    self.cached_date_style = Some((style_id, ok));
-                    ok
+                let known_style = match date.kind() {
+                    crabxl_core::DateKind::Date => self.encoding.date_styles.date.get(),
+                    crabxl_core::DateKind::DateTime => self.encoding.date_styles.datetime.get(),
+                    crabxl_core::DateKind::Time => self.encoding.date_styles.time.get(),
+                    crabxl_core::DateKind::Duration => self.encoding.date_styles.duration.get(),
                 };
+                let date_formatted =
+                    if date.kind() == crabxl_core::DateKind::Duration || style_id == known_style {
+                        true
+                    } else if let Some((id, ok)) = self.cached_date_style
+                        && id == style_id
+                    {
+                        ok
+                    } else {
+                        let ok = self
+                            .styles
+                            .number_format(style_id)
+                            .and_then(crabxl_core::classify_number_format)
+                            .is_some();
+                        self.cached_date_style = Some((style_id, ok));
+                        ok
+                    };
                 if date_formatted {
                     if self.can_fast_write(64)
                         && let Ok(serial) = date.serial_in(self.encoding.epoch)

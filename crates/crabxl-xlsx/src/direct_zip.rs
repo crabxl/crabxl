@@ -253,9 +253,92 @@ impl DirectZip {
                     "Truncated raw ZIP entry during direct copy",
                 ));
             }
-            self.write_bytes(&buf[..n])?;
+            self.write_large_bytes(&buf[..n])?;
             remaining -= n as u64;
         }
+        self.entries.push(DirectZipEntry {
+            name: name.to_owned(),
+            method,
+            flags: 0,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        });
+        Ok(())
+    }
+
+    /// Write an already-compressed or stored in-memory payload directly into the ZIP.
+    pub(crate) fn write_raw_bytes(
+        &mut self,
+        name: &str,
+        method: u16,
+        crc32: u32,
+        uncompressed_size: u64,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        let compressed_size = payload.len() as u64;
+        let local_header_offset = self.offset;
+        let zip64_local = uncompressed_size >= U32_MAX_U64 || compressed_size >= U32_MAX_U64;
+        write_local_header(
+            self,
+            name,
+            method,
+            0,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            zip64_local,
+        )?;
+        self.write_large_bytes(payload)?;
+        self.entries.push(DirectZipEntry {
+            name: name.to_owned(),
+            method,
+            flags: 0,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        });
+        Ok(())
+    }
+
+    /// Copy an already-compressed or stored payload directly from `file` (positioned at
+    /// the start of the payload) into the staging file, using `io::copy` (`copy_file_range`
+    /// on Linux) with zero user-space buffer copy.
+    pub(crate) fn write_raw_file(
+        &mut self,
+        name: &str,
+        method: u16,
+        crc32: u32,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        file: &mut std::fs::File,
+    ) -> io::Result<()> {
+        let local_header_offset = self.offset;
+        let zip64_local = uncompressed_size >= U32_MAX_U64 || compressed_size >= U32_MAX_U64;
+        write_local_header(
+            self,
+            name,
+            method,
+            0,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            zip64_local,
+        )?;
+        self.writer.flush()?;
+        let copied = io::copy(
+            &mut std::io::Read::take(file, compressed_size),
+            self.writer.get_mut().as_file_mut(),
+        )?;
+        if copied != compressed_size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Truncated raw ZIP entry during direct file copy",
+            ));
+        }
+        self.offset = self.offset.saturating_add(copied);
         self.entries.push(DirectZipEntry {
             name: name.to_owned(),
             method,
