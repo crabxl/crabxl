@@ -436,15 +436,24 @@ impl WorksheetWriter<'_> {
                 styles: &writer.styles,
             };
             let written = writer.inner.write_row_with(row, |cells| {
-                f(&mut RowWriter {
+                let written = f(&mut RowWriter {
                     cells,
                     row: index,
                     column: 0,
                     styles: &styles,
                     missing: &mut missing,
-                })
+                });
+                // A caller that recovered from the missing style must not
+                // commit the row without its date.
+                match missing {
+                    Some(_) => Err(Error::new(
+                        ErrorKind::InvalidState,
+                        "The date style is not registered yet",
+                    )),
+                    None => written,
+                }
             });
-            let Some(format) = missing.filter(|_| written.is_err()) else {
+            let Some(format) = missing else {
                 written?;
                 break;
             };

@@ -1117,8 +1117,9 @@ fn writer_appends_rows_from_cell_calls_like_rows() {
                 cells.text(&text)?;
                 cells.boolean(i % 2 == 0)?;
                 cells.blank()?;
+                // A fallback for failed dates must not replace valid ones.
                 for date in &dates {
-                    cells.temporal(date)?;
+                    cells.temporal(date).or_else(|_| cells.blank())?;
                 }
                 cells.input(formula())
             })
