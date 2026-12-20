@@ -1082,3 +1082,81 @@ fn range_functions_calculate_on_added_and_renamed_sheets() {
     sheet.set_formula("C8", "SUM(Renamed!B2:B4)").unwrap();
     check(&mut book, "Renamed");
 }
+
+#[test]
+fn writer_appends_rows_from_cell_calls_like_rows() {
+    let dates = [
+        Temporal::date(2026, 1, 2).unwrap(),
+        Temporal::datetime(2026, 1, 2, 3, 4, 5, 0).unwrap(),
+        Temporal::time(6, 7, 8, 0).unwrap(),
+        Temporal::duration(1, 30, 0).unwrap(),
+    ];
+    let formula = || crabxl::CellInput::Formula(Formula::new("SUM(A1:B1)").unwrap());
+    let options = WriteOptions::new().with_compression(1);
+    let mut rows = Writer::new(&options).unwrap();
+    let mut calls = Writer::new(&options).unwrap();
+    let mut by_row = rows.add_worksheet("S").unwrap();
+    let mut by_call = calls.add_worksheet("S").unwrap();
+    for i in 0..50_i64 {
+        let text = format!("t{i} <&>");
+        let value = crabxl::CellInput::Value;
+        let mut row = vec![
+            value(Value::from(i)),
+            value(Value::from(i as f64 * 1.5)),
+            value(Value::from(text.as_str())),
+            value(Value::from(i % 2 == 0)),
+            value(Value::Blank),
+        ];
+        row.extend(dates.iter().map(|date| value(Value::Temporal(*date))));
+        row.push(formula());
+        assert_eq!(by_row.append_row(row).unwrap(), i as u32);
+        let index = by_call
+            .append_row_with(|cells| {
+                cells.integer(i)?;
+                cells.number(i as f64 * 1.5)?;
+                cells.text(&text)?;
+                cells.boolean(i % 2 == 0)?;
+                cells.blank()?;
+                for date in &dates {
+                    cells.temporal(date)?;
+                }
+                cells.input(formula())
+            })
+            .unwrap();
+        assert_eq!(index, i as u32);
+        // A failed row writes nothing and keeps its index for the next row.
+        for bad in [f64::NAN, f64::INFINITY] {
+            let error = by_call
+                .append_row_with(|cells| {
+                    cells.integer(1)?;
+                    cells.number(bad)
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+        let error = by_call
+            .append_row_with(|cells| cells.text(&"é".repeat(32_768)))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+    }
+    by_call
+        .append_row_with(|cells| cells.text(&"é".repeat(32_767)))
+        .unwrap();
+    by_row.append_row(["é".repeat(32_767)]).unwrap();
+    let unzip = |writer: Writer| {
+        let bytes = writer.finish_into(Cursor::new(Vec::new())).unwrap();
+        let mut archive = zip::ZipArchive::new(bytes).unwrap();
+        (0..archive.len())
+            .map(|index| {
+                let mut entry = archive.by_index(index).unwrap();
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+                (
+                    entry.name().unwrap().into_owned(),
+                    String::from_utf8(data).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(unzip(calls), unzip(rows));
+}

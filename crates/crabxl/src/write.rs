@@ -26,7 +26,7 @@ use crate::features::{ConditionalFormat, DataValidation};
 use crate::reference::{CellRef, IntoCellRef, IntoRange, IntoSpan};
 use crate::row::IntoRow;
 use crate::style::Style;
-use crate::value::{CellInput, Value, to_core};
+use crate::value::{CellInput, Temporal, Value, to_core};
 use crate::{Error, ErrorKind, Result};
 use crabxl_core::{Cell, ColumnDimension, ColumnIndex, RowIndex, StyleId};
 use crabxl_xlsx::WorkbookWriter;
@@ -236,6 +236,110 @@ impl Writer {
     }
 }
 
+/// The registered styles of unstyled date and time cells.
+struct TemporalStyles<'a> {
+    plain: &'a Style,
+    temporal: &'a HashMap<(usize, &'static str), (Style, Style)>,
+    styles: &'a HashMap<usize, (Style, StyleId)>,
+}
+
+/// Writes the cells of one row, in column order, for
+/// [`WorksheetWriter::append_row_with`]. Each call fills the next column.
+pub struct RowWriter<'a, 'b> {
+    cells: &'a mut crabxl_xlsx::RowCells<'b>,
+    row: u32,
+    column: u32,
+    styles: &'a TemporalStyles<'a>,
+    missing: &'a mut Option<&'static str>,
+}
+
+impl RowWriter<'_, '_> {
+    fn next(&mut self, written: Result<()>) -> Result<()> {
+        written?;
+        self.column += 1;
+        Ok(())
+    }
+    fn invalid(&self, error: Error) -> Error {
+        match CellRef::new(self.row, self.column) {
+            Ok(cell) => error.with_cell(cell.0),
+            Err(_) => error,
+        }
+    }
+    /// Leave the next cell empty.
+    pub fn blank(&mut self) -> Result<()> {
+        // An empty cell, as `append_row` writes, so the row's extent is the same.
+        let written = self
+            .cells
+            .value(&crabxl_core::CellValue::Empty, StyleId::new(0));
+        self.next(written)
+    }
+    /// Write an integer.
+    pub fn integer(&mut self, value: i64) -> Result<()> {
+        let written = self.cells.integer(value);
+        self.next(written)
+    }
+    /// Write a number. NaN and infinity are rejected because XLSX cannot
+    /// store them.
+    pub fn number(&mut self, value: f64) -> Result<()> {
+        if !value.is_finite() {
+            return Err(self.invalid(Error::new(
+                ErrorKind::InvalidData,
+                "XLSX cannot store NaN or infinity",
+            )));
+        }
+        let written = self.cells.number(value);
+        self.next(written)
+    }
+    /// Write `TRUE` or `FALSE`.
+    pub fn boolean(&mut self, value: bool) -> Result<()> {
+        let written = self.cells.boolean(value);
+        self.next(written)
+    }
+    /// Write text of at most 32,767 characters.
+    pub fn text(&mut self, value: &str) -> Result<()> {
+        // At most 32,767 bytes cannot be more characters; skip the count.
+        if value.len() > 32_767 && value.chars().count() > 32_767 {
+            return Err(self.invalid(Error::new(
+                ErrorKind::LimitExceeded,
+                "A cell holds at most 32,767 characters",
+            )));
+        }
+        let written = self.cells.text(value);
+        self.next(written)
+    }
+    /// Write a date or time with the default number format of its kind.
+    pub fn temporal(&mut self, value: &Temporal) -> Result<()> {
+        let format = value.default_format();
+        let id = self
+            .styles
+            .temporal
+            .get(&(self.styles.plain.identity(), format))
+            .and_then(|(_, dated)| self.styles.styles.get(&dated.identity()))
+            .map(|(_, id)| *id);
+        let Some(id) = id else {
+            *self.missing = Some(format);
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "The date style is not registered yet",
+            ));
+        };
+        let written = self.cells.date(&value.0, id);
+        self.next(written)
+    }
+    /// Write any cell input, such as a formula or an error value.
+    pub fn input(&mut self, input: CellInput) -> Result<()> {
+        match input {
+            CellInput::Value(Value::Blank) => self.blank(),
+            CellInput::Value(Value::Temporal(value)) => self.temporal(&value),
+            input => {
+                let value = to_core(input).map_err(|error| self.invalid(error))?;
+                let written = self.cells.value(&value, StyleId::new(0));
+                self.next(written)
+            }
+        }
+    }
+}
+
 /// Writes one worksheet of a [`Writer`].
 pub struct WorksheetWriter<'a> {
     writer: &'a mut Writer,
@@ -304,6 +408,50 @@ impl WorksheetWriter<'_> {
         let written = self.writer.inner.write_row(&row);
         self.writer.row = row.cells;
         written?;
+        let state = self.writer.state(self.id);
+        state.next_row = index + 1;
+        state.rows_written = true;
+        Ok(index)
+    }
+    /// Append one unstyled row by writing its cells in column order, without
+    /// building the row first. Returns the row index, as
+    /// [`append_row`](Self::append_row) does, and writes the same bytes.
+    ///
+    /// `f` can run more than once: the first date or time of each kind
+    /// registers its style, and then the row is written again. Nothing of a
+    /// failed attempt is written.
+    pub fn append_row_with(
+        &mut self,
+        mut f: impl FnMut(&mut RowWriter<'_, '_>) -> Result<()>,
+    ) -> Result<u32> {
+        let index = self.writer.state(self.id).next_row;
+        let row = RowIndex::new(index)?;
+        self.writer.inner.activate_sheet(self.id)?;
+        loop {
+            let mut missing = None;
+            let writer = &mut *self.writer;
+            let styles = TemporalStyles {
+                plain: &writer.plain,
+                temporal: &writer.temporal,
+                styles: &writer.styles,
+            };
+            let written = writer.inner.write_row_with(row, |cells| {
+                f(&mut RowWriter {
+                    cells,
+                    row: index,
+                    column: 0,
+                    styles: &styles,
+                    missing: &mut missing,
+                })
+            });
+            let Some(format) = missing.filter(|_| written.is_err()) else {
+                written?;
+                break;
+            };
+            let plain = self.writer.plain.clone();
+            let dated = self.writer.temporal_style(&plain, format);
+            self.writer.style_id(&dated)?;
+        }
         let state = self.writer.state(self.id);
         state.next_row = index + 1;
         state.rows_written = true;

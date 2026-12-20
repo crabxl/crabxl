@@ -266,7 +266,7 @@ pub enum TemporalKind {
 /// The value keeps the exact serial number from the file, including serials
 /// that have no calendar date (such as Excel's 1900-02-29).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Temporal(ExcelDateTime);
+pub struct Temporal(pub(crate) ExcelDateTime);
 
 impl Temporal {
     /// A calendar date.
