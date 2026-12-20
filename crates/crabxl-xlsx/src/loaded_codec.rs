@@ -382,30 +382,56 @@ pub(crate) fn validate_model(sheet: &Worksheet, catalog: Option<&StyleCatalog>) 
     Ok(())
 }
 pub(crate) fn dimension(sheet: &Worksheet) -> String {
-    let bounds = sheet
-        .cells()
-        .map(|cell| (cell.address, cell.address))
-        .chain(
-            sheet
-                .merged_ranges()
-                .virtual_ranges()
-                .map(|range| (range.range().start, range.range().end)),
-        );
-    let mut first: Option<crabxl_core::CellAddress> = None;
-    let mut last: Option<crabxl_core::CellAddress> = None;
-    for (start, end) in bounds {
-        first = Some(first.map_or(start, |first| crabxl_core::CellAddress {
-            row: first.row.min(start.row),
-            column: first.column.min(start.column),
-        }));
-        last = Some(last.map_or(end, |last| crabxl_core::CellAddress {
-            row: last.row.max(end.row),
-            column: last.column.max(end.column),
-        }));
+    let mut min_row = u32::MAX;
+    let mut min_col = u32::MAX;
+    let mut max_row = 0u32;
+    let mut max_col = 0u32;
+    let mut any = false;
+    for cell in sheet.cells() {
+        any = true;
+        let r = cell.address.row.get();
+        let c = cell.address.column.get();
+        if r < min_row {
+            min_row = r;
+        }
+        if r > max_row {
+            max_row = r;
+        }
+        if c < min_col {
+            min_col = c;
+        }
+        if c > max_col {
+            max_col = c;
+        }
     }
-    match (first, last) {
-        (Some(first), Some(last)) => format!("{first}:{last}"),
-        _ => "A1:A1".into(),
+    for range in sheet.merged_ranges().virtual_ranges() {
+        any = true;
+        let start = range.range().start;
+        let end = range.range().end;
+        min_row = min_row.min(start.row.get());
+        min_col = min_col.min(start.column.get());
+        max_row = max_row.max(end.row.get());
+        max_col = max_col.max(end.column.get());
+    }
+    if any
+        && let (Ok(r0), Ok(c0), Ok(r1), Ok(c1)) = (
+            crabxl_core::RowIndex::new(min_row),
+            crabxl_core::ColumnIndex::new(min_col),
+            crabxl_core::RowIndex::new(max_row),
+            crabxl_core::ColumnIndex::new(max_col),
+        )
+    {
+        let first = crabxl_core::CellAddress {
+            row: r0,
+            column: c0,
+        };
+        let last = crabxl_core::CellAddress {
+            row: r1,
+            column: c1,
+        };
+        format!("{first}:{last}")
+    } else {
+        "A1:A1".into()
     }
 }
 
@@ -435,10 +461,177 @@ pub(crate) fn write_data<W: Write>(
     let mut last = None;
     write!(output, "<sheetData xmlns=\"{uri}\">")
         .map_err(|cause| crate::writer::io_error("Cannot start model sheetData", cause))?;
-    if !sheet.merged_ranges().has_virtual_styles() {
+    if !sheet.merged_ranges().has_virtual_styles()
+        && sheet.dimensions().rows().is_empty()
+        && !encoding.iso_dates
+    {
+        const FLUSH_THRESHOLD: usize = 64 * 1024;
+        let mut chunk = Vec::with_capacity(FLUSH_THRESHOLD + 4096);
+        let style_count = catalog.map_or(1, |c| c.cell_formats.len());
+        let mut cached_date_style: Option<(u32, bool)> = None;
+        let max_row_bytes = limits.max_row_bytes;
+        let max_cell_bytes = limits.max_cell_bytes;
+        let max_row_cells = limits.max_row_cells;
+        let mut ibuf = itoa::Buffer::new();
+        let mut current_row: Option<crabxl_core::RowIndex> = None;
+        let mut row_start = 0usize;
+        let mut expected_col = 0u32;
+        let mut row_cell_count = 0usize;
+        let mut row_failed = false;
+        let mut fallback_cells: Vec<&crabxl_core::Cell> = Vec::new();
+        for cell in sheet.cells() {
+            let row = cell.address.row;
+            if current_row != Some(row) {
+                if let Some(prev_row) = current_row {
+                    if row_failed {
+                        if !chunk.is_empty() {
+                            output.write_all(&chunk).map_err(|cause| {
+                                crate::writer::io_error("Cannot write model row", cause)
+                            })?;
+                            chunk.clear();
+                        }
+                        encode_model_row_with_dimension(
+                            &mut buffer,
+                            prev_row,
+                            None,
+                            fallback_cells.iter().copied().map(CellView::from),
+                            catalog,
+                            limits,
+                            encoding,
+                        )?;
+                        output.write_all(&buffer.data).map_err(|cause| {
+                            crate::writer::io_error("Cannot write model row", cause)
+                        })?;
+                        fallback_cells.clear();
+                    } else {
+                        chunk.extend_from_slice(b"</row>");
+                        if chunk.len() - row_start > max_row_bytes {
+                            chunk.truncate(row_start);
+                            if !chunk.is_empty() {
+                                output.write_all(&chunk).map_err(|cause| {
+                                    crate::writer::io_error("Cannot write model row", cause)
+                                })?;
+                                chunk.clear();
+                            }
+                            encode_model_row_with_dimension(
+                                &mut buffer,
+                                prev_row,
+                                None,
+                                sheet.row_cells(prev_row).map(CellView::from),
+                                catalog,
+                                limits,
+                                encoding,
+                            )?;
+                            output.write_all(&buffer.data).map_err(|cause| {
+                                crate::writer::io_error("Cannot write model row", cause)
+                            })?;
+                        } else if chunk.len() >= FLUSH_THRESHOLD {
+                            output.write_all(&chunk).map_err(|cause| {
+                                crate::writer::io_error("Cannot write model row", cause)
+                            })?;
+                            chunk.clear();
+                        }
+                    }
+                    last = Some(prev_row.get());
+                }
+                current_row = Some(row);
+                row_start = chunk.len();
+                expected_col = 0;
+                row_cell_count = 0;
+                row_failed = false;
+                chunk.extend_from_slice(b"<row r=\"");
+                chunk.extend_from_slice(ibuf.format(row.get() + 1).as_bytes());
+                chunk.extend_from_slice(b"\">");
+            }
+            if row_failed {
+                fallback_cells.push(cell);
+                continue;
+            }
+            row_cell_count += 1;
+            if row_cell_count > max_row_cells
+                || cell.address.column.get() != expected_col
+                || !try_encode_plain_cell(
+                    &mut chunk,
+                    cell,
+                    catalog,
+                    style_count,
+                    &mut cached_date_style,
+                    encoding.epoch,
+                    max_cell_bytes,
+                    &mut ibuf,
+                )
+                || chunk.len() - row_start > max_row_bytes
+            {
+                chunk.truncate(row_start);
+                row_failed = true;
+                fallback_cells.clear();
+                fallback_cells.extend(sheet.row_cells(row).take(row_cell_count));
+            } else {
+                expected_col += 1;
+            }
+        }
+        if let Some(prev_row) = current_row {
+            if row_failed {
+                if !chunk.is_empty() {
+                    output.write_all(&chunk).map_err(|cause| {
+                        crate::writer::io_error("Cannot write model row", cause)
+                    })?;
+                    chunk.clear();
+                }
+                encode_model_row_with_dimension(
+                    &mut buffer,
+                    prev_row,
+                    None,
+                    fallback_cells.iter().copied().map(CellView::from),
+                    catalog,
+                    limits,
+                    encoding,
+                )?;
+                output
+                    .write_all(&buffer.data)
+                    .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
+            } else {
+                chunk.extend_from_slice(b"</row>");
+                if chunk.len() - row_start > max_row_bytes {
+                    chunk.truncate(row_start);
+                    if !chunk.is_empty() {
+                        output.write_all(&chunk).map_err(|cause| {
+                            crate::writer::io_error("Cannot write model row", cause)
+                        })?;
+                        chunk.clear();
+                    }
+                    encode_model_row_with_dimension(
+                        &mut buffer,
+                        prev_row,
+                        None,
+                        sheet.row_cells(prev_row).map(CellView::from),
+                        catalog,
+                        limits,
+                        encoding,
+                    )?;
+                    output.write_all(&buffer.data).map_err(|cause| {
+                        crate::writer::io_error("Cannot write model row", cause)
+                    })?;
+                }
+            }
+            last = Some(prev_row.get());
+        }
+        if !chunk.is_empty() {
+            output
+                .write_all(&chunk)
+                .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
+        }
+    } else if !sheet.merged_ranges().has_virtual_styles() {
+        const FLUSH_THRESHOLD: usize = 64 * 1024;
+        let mut chunk = Vec::with_capacity(FLUSH_THRESHOLD + 4096);
+        let style_count = catalog.map_or(1, |c| c.cell_formats.len());
+        let mut cached_date_style: Option<(u32, bool)> = None;
         let mut cells = sheet.cells().peekable();
         let mut dimensions = sheet.dimensions().rows().iter().peekable();
         let mut row_cells: Vec<&crabxl_core::Cell> = Vec::new();
+        let max_row_bytes = limits.max_row_bytes;
+        let max_cell_bytes = limits.max_cell_bytes;
+        let max_row_cells = limits.max_row_cells;
         while cells.peek().is_some() || dimensions.peek().is_some() {
             let cell_row = cells.peek().map(|cell| cell.address.row);
             let dim_row = dimensions.peek().map(|row| row.index);
@@ -453,6 +646,37 @@ pub(crate) fn write_data<W: Write>(
                 row_cells.push(cell);
             }
             let dimension = dimensions.next_if(|d| d.index == row);
+            if dimension.is_none()
+                && !encoding.iso_dates
+                && !row_cells.is_empty()
+                && row_cells.len() <= max_row_cells
+                && try_encode_plain_row(
+                    &mut chunk,
+                    row,
+                    &row_cells,
+                    catalog,
+                    style_count,
+                    &mut cached_date_style,
+                    encoding.epoch,
+                    max_row_bytes,
+                    max_cell_bytes,
+                )
+            {
+                if chunk.len() >= FLUSH_THRESHOLD {
+                    output.write_all(&chunk).map_err(|cause| {
+                        crate::writer::io_error("Cannot write model row", cause)
+                    })?;
+                    chunk.clear();
+                }
+                last = Some(row.get());
+                continue;
+            }
+            if !chunk.is_empty() {
+                output
+                    .write_all(&chunk)
+                    .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
+                chunk.clear();
+            }
             encode_model_row_with_dimension(
                 &mut buffer,
                 row,
@@ -466,6 +690,11 @@ pub(crate) fn write_data<W: Write>(
                 .write_all(&buffer.data)
                 .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
             last = Some(row.get());
+        }
+        if !chunk.is_empty() {
+            output
+                .write_all(&chunk)
+                .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
         }
     } else {
         let mut cells = sheet.row_indices().peekable();
@@ -610,6 +839,151 @@ pub(crate) fn write_new<W: Write>(
     output
         .write_all(b"</worksheet>")
         .map_err(|cause| crate::writer::io_error("Cannot finish new model worksheet", cause))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn try_encode_plain_cell(
+    out: &mut Vec<u8>,
+    cell: &crabxl_core::Cell,
+    catalog: Option<&StyleCatalog>,
+    style_count: usize,
+    cached_date_style: &mut Option<(u32, bool)>,
+    epoch: DateEpoch,
+    max_cell_bytes: usize,
+    ibuf: &mut itoa::Buffer,
+) -> bool {
+    let style = cell.style.get();
+    if style as usize >= style_count {
+        return false;
+    }
+    match &cell.value {
+        crabxl_core::CellValue::Integer(v) if style == 0 => {
+            out.extend_from_slice(b"<c><v>");
+            out.extend_from_slice(ibuf.format(*v).as_bytes());
+            out.extend_from_slice(b"</v></c>");
+            true
+        }
+        crabxl_core::CellValue::Number(v) if style == 0 && v.is_finite() => {
+            out.extend_from_slice(b"<c><v>");
+            crate::encode::write_float_vec(out, *v);
+            out.extend_from_slice(b"</v></c>");
+            true
+        }
+        crabxl_core::CellValue::Boolean(v) if style == 0 => {
+            out.extend_from_slice(if *v {
+                b"<c t=\"b\"><v>1</v></c>"
+            } else {
+                b"<c t=\"b\"><v>0</v></c>"
+            });
+            true
+        }
+        crabxl_core::CellValue::Text(v) if style == 0 => {
+            let s = v.as_str();
+            let len = s.len();
+            if len > max_cell_bytes || len > 32_767 {
+                return false;
+            }
+            let bytes = s.as_bytes();
+            let mut mask = 0u8;
+            for &b in bytes {
+                mask |= crate::encode::TEXT_CLASS[b as usize];
+            }
+            if mask != 0 {
+                return false;
+            }
+            let preserve = bytes
+                .first()
+                .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                || bytes
+                    .last()
+                    .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+            out.extend_from_slice(if preserve {
+                b"<c t=\"inlineStr\"><is><t xml:space=\"preserve\">"
+            } else {
+                b"<c t=\"inlineStr\"><is><t>"
+            });
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(b"</t></is></c>");
+            true
+        }
+        crabxl_core::CellValue::DateTime(dt) if style != 0 && !dt.requires_serial_encoding() => {
+            let date_formatted = if dt.kind() == crabxl_core::DateKind::Duration {
+                true
+            } else if let Some((id, ok)) = *cached_date_style
+                && id == style
+            {
+                ok
+            } else {
+                let ok = catalog
+                    .and_then(|cat| {
+                        cat.cell_format(crabxl_core::StyleId::new(style))
+                            .and_then(|format| cat.number_format(format.number_format_id))
+                    })
+                    .and_then(crabxl_core::classify_number_format)
+                    .is_some();
+                *cached_date_style = Some((style, ok));
+                ok
+            };
+            if !date_formatted {
+                return false;
+            }
+            let Ok(serial) = dt.serial_in(epoch) else {
+                return false;
+            };
+            out.extend_from_slice(b"<c s=\"");
+            out.extend_from_slice(ibuf.format(style).as_bytes());
+            out.extend_from_slice(b"\"><v>");
+            crate::encode::write_float_vec(out, serial);
+            out.extend_from_slice(b"</v></c>");
+            true
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_encode_plain_row(
+    out: &mut Vec<u8>,
+    row: crabxl_core::RowIndex,
+    cells: &[&crabxl_core::Cell],
+    catalog: Option<&StyleCatalog>,
+    style_count: usize,
+    cached_date_style: &mut Option<(u32, bool)>,
+    epoch: DateEpoch,
+    max_row_bytes: usize,
+    max_cell_bytes: usize,
+) -> bool {
+    let start = out.len();
+    let mut ibuf = itoa::Buffer::new();
+    out.extend_from_slice(b"<row r=\"");
+    out.extend_from_slice(ibuf.format(row.get() + 1).as_bytes());
+    out.extend_from_slice(b"\">");
+    for (expected_col, cell) in cells.iter().enumerate() {
+        if cell.address.column.get() as usize != expected_col
+            || !try_encode_plain_cell(
+                out,
+                cell,
+                catalog,
+                style_count,
+                cached_date_style,
+                epoch,
+                max_cell_bytes,
+                &mut ibuf,
+            )
+            || out.len() - start > max_row_bytes
+        {
+            out.truncate(start);
+            return false;
+        }
+    }
+    out.extend_from_slice(b"</row>");
+    if out.len() - start > max_row_bytes {
+        out.truncate(start);
+        return false;
+    }
+    true
 }
 
 fn encode_model_row_with_dimension<'a>(

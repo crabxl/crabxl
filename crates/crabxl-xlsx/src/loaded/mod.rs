@@ -654,7 +654,27 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
     /// complete package is written and flushed, and is unchanged on failure.
     /// Saving over the source path is safe. See [`crate::write_atomically`].
     pub fn save_path(&mut self, path: impl AsRef<Path>, options: SaveOptions) -> Result<SaveStats> {
-        crate::write_atomically(path, |file| Ok(self.save(file, options)?.1))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.prepare_hyperlink_values_for_save()?;
+            self.prepare_features_for_save()?;
+            let result = self.editor.save_with_models_path(
+                path,
+                options,
+                Some(&self.bank),
+                self.mapping_bytes(),
+                self.options.read.data_only,
+            );
+            self.editor.keep_model_caches = false;
+            let stats = result?;
+            self.bank
+                .set_active_view_index(self.editor.active_view_index());
+            Ok(stats)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::write_atomically(path, |file| Ok(self.save(file, options)?.1))
+        }
     }
     /// Release all loaded models and source caches, returning the caller's
     /// original seekable source without closing a caller-owned borrowed handle.

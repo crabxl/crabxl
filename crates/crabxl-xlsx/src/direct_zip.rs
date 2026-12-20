@@ -44,6 +44,7 @@ pub(crate) struct DirectZip {
     offset: u64,
     entries: Vec<DirectZipEntry>,
     scratch: Vec<u8>,
+    comment: Vec<u8>,
 }
 
 impl DirectZip {
@@ -60,7 +61,12 @@ impl DirectZip {
             offset: 0,
             entries: Vec::with_capacity(16),
             scratch: Vec::with_capacity(8 * 1024),
+            comment: Vec::new(),
         })
+    }
+
+    pub(crate) fn set_raw_comment(&mut self, comment: Vec<u8>) {
+        self.comment = comment;
     }
 
     pub(crate) fn path_bytes(&self) -> usize {
@@ -264,7 +270,7 @@ impl DirectZip {
     /// Write the Central Directory, optional Zip64 EOCD/Locator, and EOCD, then
     /// atomically persist the staging file to `target`.
     pub(crate) fn finish(mut self) -> io::Result<()> {
-        let cd_bytes = encode_central_directory(&self.entries, self.offset);
+        let cd_bytes = encode_central_directory(&self.entries, self.offset, &self.comment);
         self.write_bytes(&cd_bytes)?;
         self.writer.flush()?;
         let staging = self
@@ -280,7 +286,7 @@ impl DirectZip {
     /// Finalize the archive in the staging file and stream it into `output` without
     /// persisting to `target` (supports `Writer::create` finalized via `finish_into`).
     pub(crate) fn finish_into_writer<W: Write>(mut self, mut output: W) -> io::Result<W> {
-        let cd_bytes = encode_central_directory(&self.entries, self.offset);
+        let cd_bytes = encode_central_directory(&self.entries, self.offset, &self.comment);
         self.write_bytes(&cd_bytes)?;
         self.writer.flush()?;
         let mut staging = self
@@ -492,7 +498,11 @@ fn write_local_header(
     zip.write_bytes(&header)
 }
 
-pub(crate) fn encode_central_directory(entries: &[DirectZipEntry], cd_offset: u64) -> Vec<u8> {
+pub(crate) fn encode_central_directory(
+    entries: &[DirectZipEntry],
+    cd_offset: u64,
+    comment: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(entries.len() * 80 + 128);
     for entry in entries {
         let need_uncomp = entry.uncompressed_size >= U32_MAX_U64;
@@ -607,7 +617,9 @@ pub(crate) fn encode_central_directory(entries: &[DirectZipEntry], cd_offset: u6
         })
         .to_le_bytes(),
     );
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    let comment_len = comment.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(comment_len as u16).to_le_bytes());
+    out.extend_from_slice(&comment[..comment_len]);
     out
 }
 
@@ -626,7 +638,7 @@ mod tests {
             uncompressed_size: U32_MAX_U64 + 5000,
             local_header_offset: 0,
         }];
-        let cd = encode_central_directory(&entries, U32_MAX_U64 + 200);
+        let cd = encode_central_directory(&entries, U32_MAX_U64 + 200, &[]);
         // Must contain Zip64 EOCD signature, Zip64 locator signature, and EOCD signature
         assert!(cd.windows(4).any(|w| w == ZIP64_EOCD_SIG.to_le_bytes()));
         assert!(cd.windows(4).any(|w| w == ZIP64_LOCATOR_SIG.to_le_bytes()));

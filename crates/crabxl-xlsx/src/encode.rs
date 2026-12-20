@@ -360,7 +360,7 @@ const TEXT_PRESERVE: u8 = 1 << 1;
 const TEXT_HAS_EF: u8 = 1 << 2;
 const TEXT_FORBIDDEN: u8 = 1 << 3;
 
-const TEXT_CLASS: [u8; 256] = {
+pub(crate) const TEXT_CLASS: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut i = 0usize;
     while i < 0x20 {
@@ -1302,6 +1302,7 @@ pub struct RowCells<'a> {
     registry_styles: bool,
     encoding: ValueEncoding,
     annotation_maxima: (usize, usize),
+    cached_date_style: Option<(u32, bool)>,
 }
 
 impl<'a> RowCells<'a> {
@@ -1361,6 +1362,7 @@ impl<'a> RowCells<'a> {
             registry_styles,
             encoding,
             annotation_maxima: (0, 0),
+            cached_date_style: None,
         })
     }
 
@@ -1528,15 +1530,25 @@ impl<'a> RowCells<'a> {
             if style_id == 0 && self.registry_styles {
                 return self.write_plain(Plain::Date(date), 0);
             }
-            if style_id != 0
-                && (date.kind() == crabxl_core::DateKind::Duration
-                    || self
+            if style_id != 0 {
+                let date_formatted = if date.kind() == crabxl_core::DateKind::Duration {
+                    true
+                } else if let Some((id, ok)) = self.cached_date_style
+                    && id == style_id
+                {
+                    ok
+                } else {
+                    let ok = self
                         .styles
                         .number_format(style_id)
                         .and_then(crabxl_core::classify_number_format)
-                        .is_some())
-            {
-                return self.write_plain(Plain::StyledDate(date), style_id);
+                        .is_some();
+                    self.cached_date_style = Some((style_id, ok));
+                    ok
+                };
+                if date_formatted {
+                    return self.write_plain(Plain::StyledDate(date), style_id);
+                }
             }
         }
         self.value(&CellValue::DateTime(Box::new(*date)), style)
@@ -1854,10 +1866,21 @@ pub(crate) fn write_xstring(output: &mut impl Write, text: &str) -> io::Result<(
 
 /// Fast-path finite float append directly to a `Vec<u8>`.
 #[inline]
-fn write_float_vec(output: &mut Vec<u8>, value: f64) {
+pub(crate) fn write_float_vec(output: &mut Vec<u8>, value: f64) {
+    let abs = value.abs();
+    // Integral floats in the exact integer range (-2^53..2^53, excluding -0.0) format as
+    // `<digits>.0` via itoa, skipping zmij while keeping CellValue::Number round-tripping.
+    if value.fract() == 0.0
+        && abs < 9_007_199_254_740_992.0
+        && (value != 0.0 || value.is_sign_positive())
+    {
+        let mut buf = itoa::Buffer::new();
+        output.extend_from_slice(buf.format(value as i64).as_bytes());
+        output.extend_from_slice(b".0");
+        return;
+    }
     let mut formatter = zmij::Buffer::new();
     let text = formatter.format_finite(value).as_bytes();
-    let abs = value.abs();
     if (abs == 0.0 || (1e-4..1e16).contains(&abs)) && (text.len() <= 16 || !could_tie(value)) {
         output.extend_from_slice(text);
         return;

@@ -564,11 +564,9 @@ impl Workbook {
     /// Save to a path atomically.
     pub fn save_with(&mut self, path: impl AsRef<Path>, options: &SaveOptions) -> Result<()> {
         self.prepare_save(options)?;
-        crabxl_xlsx::write_atomically(path, |file| {
-            self.engine
-                .save(file, self.engine_options(options))
-                .map(|_| ())
-        })
+        let save = self.engine_options(options);
+        self.engine.save_path(path, save)?;
+        Ok(())
     }
     /// Write the workbook to a seekable writer and return the writer.
     pub fn write_to<W: Write + Seek>(&mut self, output: W, options: &SaveOptions) -> Result<W> {

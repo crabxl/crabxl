@@ -1161,3 +1161,60 @@ fn writer_appends_rows_from_cell_calls_like_rows() {
     };
     assert_eq!(unzip(calls), unzip(rows));
 }
+
+#[test]
+fn workbook_save_streams_direct_zip_and_preserves_scalar_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("direct_workbook.xlsx");
+    let mut book = Workbook::new().unwrap();
+    {
+        let mut sheet = book.add_worksheet("Data").unwrap();
+        let date = Temporal::date(2024, 3, 15).unwrap();
+        sheet
+            .append_row((
+                0_i64, 0.0_f64, 1.0_f64, -42.0_f64, 3.25_f64, true, "plain", " padded ", date,
+            ))
+            .unwrap();
+        sheet
+            .append_row((
+                99_i64, -0.0_f64, 100.0_f64, 0.5_f64, -0.25_f64, false, "a & b", "line\n2", date,
+            ))
+            .unwrap();
+    }
+    book.save(&path).unwrap();
+
+    // Verify local-header bit 3 (data descriptor) on the streamed worksheet entry.
+    let bytes = std::fs::read(&path).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut saw_sheet_dd = false;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).unwrap();
+        let name = entry.name().unwrap();
+        if name.starts_with("xl/worksheets/") && name.ends_with(".xml") {
+            let off = entry.header_start() as usize;
+            let flags = u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]);
+            assert_ne!(flags & 0x0008, 0, "expected bit-3 data descriptor flag");
+            saw_sheet_dd = true;
+        }
+    }
+    assert!(saw_sheet_dd);
+
+    // Verify scalar round-trip types (especially integral floats remaining Number::Float).
+    let mut loaded = Workbook::open(&path).unwrap();
+    let mut sheet = loaded.worksheet("Data").unwrap();
+    assert_eq!(sheet.value("A1").unwrap(), Value::from(0_i64));
+    assert_eq!(sheet.value("B1").unwrap(), Value::from(0.0_f64));
+    assert_eq!(sheet.value("C1").unwrap(), Value::from(1.0_f64));
+    assert_eq!(sheet.value("D1").unwrap(), Value::from(-42.0_f64));
+    assert_eq!(sheet.value("E1").unwrap(), Value::from(3.25_f64));
+    assert_eq!(sheet.value("F1").unwrap(), Value::Bool(true));
+    assert_eq!(sheet.value("G1").unwrap(), Value::Text("plain".into()));
+    assert_eq!(sheet.value("H1").unwrap(), Value::Text(" padded ".into()));
+    assert!(matches!(
+        sheet.value("I1").unwrap(),
+        Value::Temporal(t) if t.to_iso8601().unwrap() == "2024-03-15"
+    ));
+    assert_eq!(sheet.value("B2").unwrap(), Value::from(-0.0_f64));
+    assert_eq!(sheet.value("G2").unwrap(), Value::Text("a & b".into()));
+    assert_eq!(sheet.value("H2").unwrap(), Value::Text("line\n2".into()));
+}

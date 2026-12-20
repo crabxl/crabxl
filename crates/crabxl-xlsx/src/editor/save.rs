@@ -24,7 +24,52 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     ) -> Result<(W, SaveStats)> {
         crate::loss::with_policy(self.options.data_loss, || {
             self.check_rewritten_metadata()?;
-            self.save_models_within_policy(output, options, bank, extra_retained, data_only)
+            let (zip, stats) = self.save_models_within_policy(
+                move || {
+                    Ok(SaveZip::Zip(Box::new(ZipWriter::new(
+                        BufWriter::with_capacity(256 * 1024, output),
+                    ))))
+                },
+                options,
+                bank,
+                extra_retained,
+                data_only,
+            )?;
+            let output = zip.finish_writer()?;
+            Ok((output, stats))
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn save_with_models_path(
+        &mut self,
+        path: impl AsRef<Path>,
+        options: SaveOptions,
+        bank: Option<&crabxl_core::Workbook>,
+        extra_retained: usize,
+        data_only: bool,
+    ) -> Result<SaveStats> {
+        crate::loss::with_policy(self.options.data_loss, || {
+            self.check_rewritten_metadata()?;
+            let path = path.as_ref();
+            let level = options
+                .compression_level
+                .unwrap_or(crate::writer::DEFAULT_COMPRESSION_LEVEL);
+            let (zip, stats) = self.save_models_within_policy::<io::Cursor<Vec<u8>>>(
+                move || {
+                    let direct = crate::direct_zip::DirectZip::create(path, 256 * 1024)
+                        .map_err(|cause| io_error("Cannot create direct save archive", cause))?;
+                    Ok(SaveZip::Direct {
+                        zip: Some(direct),
+                        level,
+                    })
+                },
+                options,
+                bank,
+                extra_retained,
+                data_only,
+            )?;
+            zip.finish_path()?;
+            Ok(stats)
         })
     }
     /// Re-read the source of every replaced metadata block. A block whose
@@ -93,12 +138,12 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     }
     fn save_models_within_policy<W: Write + Seek>(
         &mut self,
-        output: W,
+        make_zip: impl FnOnce() -> Result<SaveZip<W>>,
         options: SaveOptions,
         bank: Option<&crabxl_core::Workbook>,
         extra_retained: usize,
         data_only: bool,
-    ) -> Result<(W, SaveStats)> {
+    ) -> Result<(SaveZip<W>, SaveStats)> {
         if (!self.model_patches.is_empty() || self.membership.is_some()) && bank.is_none() {
             return Err(invalid(
                 "Model rewrite requires its canonical workbook owner",
@@ -371,9 +416,8 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 "Created package parts exceed configured archive count",
             ));
         }
-        let mut zip = ZipWriter::new(output);
-        zip.set_raw_comment(self.book.archive.comment().to_vec().into_boxed_slice())
-            .map_err(|error| zip_error("Cannot preserve ZIP archive comment", error))?;
+        let mut zip = make_zip()?;
+        zip.set_raw_comment(self.book.archive.comment().to_vec())?;
         let mut stats = SaveStats::default();
         let empty_chains = HashSet::new();
         // An edit invalidates a digital signature, so a changed signed package
@@ -417,13 +461,12 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 .as_ref()
                 .filter(|_| part.name.as_ref() == "_rels/.rels")
             {
-                zip.start_file(
+                zip.write_bytes(
                     part.name.as_ref(),
                     crate::writer::compression_options(options.compression_level),
-                )
-                .map_err(|cause| zip_error("Cannot start package relationships", cause))?;
-                zip.write_all(bytes)
-                    .map_err(|cause| io_error("Cannot write package relationships", cause))?;
+                    bytes,
+                    "Cannot write package relationships",
+                )?;
                 total = total - u128::from(part.uncompressed_bytes) + bytes.len() as u128;
                 stats.rewritten_parts += 1;
                 continue;
@@ -440,36 +483,42 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 continue;
             }
             if let Some(bytes) = feature_save.replace.get(part.name.as_ref()) {
-                zip.start_file(
-                    part.name.as_ref(),
-                    crate::writer::compression_options(options.compression_level),
-                )
-                .map_err(|cause| zip_error("Cannot start rewritten feature part", cause))?;
                 let written = if part.name.as_ref() == self.workbook_relationships {
-                    patch_package_graph(
-                        io::Cursor::new(bytes.as_slice()),
-                        PartOutput {
-                            inner: BufWriter::with_capacity(64 * 1024, &mut zip),
-                            bytes: 0,
-                            maximum: self.options.resources.max_part_bytes,
-                        },
-                        &part.name,
-                        PackageGraphRewrite {
-                            chains: if dirty {
-                                &self.calc_chain_parts
-                            } else {
-                                &empty_chains
-                            },
-                            limits: self.options.resources,
-                            membership,
-                            relationships_added,
-                            additions: &catalog_parts,
-                            features: Some(&feature_save),
+                    zip.write_stream(
+                        part.name.as_ref(),
+                        crate::writer::compression_options(options.compression_level),
+                        "Cannot write rewritten feature part",
+                        |target| {
+                            patch_package_graph(
+                                io::Cursor::new(bytes.as_slice()),
+                                PartOutput {
+                                    inner: BufWriter::with_capacity(64 * 1024, target),
+                                    bytes: 0,
+                                    maximum: self.options.resources.max_part_bytes,
+                                },
+                                &part.name,
+                                PackageGraphRewrite {
+                                    chains: if dirty {
+                                        &self.calc_chain_parts
+                                    } else {
+                                        &empty_chains
+                                    },
+                                    limits: self.options.resources,
+                                    membership,
+                                    relationships_added,
+                                    additions: &catalog_parts,
+                                    features: Some(&feature_save),
+                                },
+                            )
                         },
                     )?
                 } else {
-                    zip.write_all(bytes)
-                        .map_err(|cause| io_error("Cannot write rewritten feature part", cause))?;
+                    zip.write_bytes(
+                        part.name.as_ref(),
+                        crate::writer::compression_options(options.compression_level),
+                        bytes,
+                        "Cannot write rewritten feature part",
+                    )?;
                     bytes.len() as u64
                 };
                 total = total - u128::from(part.uncompressed_bytes) + u128::from(written);
@@ -507,15 +556,12 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                         "Hyperlink relationship part exceeds configured limit",
                     ));
                 }
-                zip.start_file(
+                zip.write_bytes(
                     part.name.as_ref(),
                     crate::writer::compression_options(options.compression_level),
-                )
-                .map_err(|cause| {
-                    zip_error("Cannot start rewritten hyperlink relationships", cause)
-                })?;
-                zip.write_all(bytes)
-                    .map_err(|cause| io_error("Cannot write hyperlink relationships", cause))?;
+                    bytes,
+                    "Cannot write hyperlink relationships",
+                )?;
                 total = total - u128::from(part.uncompressed_bytes) + bytes.len() as u128;
                 if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
                     return Err(limit("Edited hyperlink package exceeds configured limit"));
@@ -592,168 +638,167 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 } else {
                     None
                 };
-                if packed.is_none() {
-                    // Rewritten parts use the selected level; copied parts keep their bytes.
-                    zip.start_file(
-                        part.name.as_ref(),
-                        crate::writer::compression_options(options.compression_level).large_file(
-                            self.options.resources.max_part_bytes >= u64::from(u32::MAX),
-                        ),
-                    )
-                    .map_err(|error| {
-                        zip_error("Cannot start affected XML part", error)
-                            .with_part(part.name.as_ref())
-                    })?;
-                }
-                let target: &mut dyn Write = match packed.as_mut() {
-                    Some(packed) => packed,
-                    None => &mut zip,
-                };
-                let budget = PartOutput {
-                    // Batch XML event fragments before feeding the compressor.
-                    // The fixed buffer fits the operation's 64 KiB work reserve.
-                    inner: BufWriter::with_capacity(64 * 1024, target),
-                    bytes: 0,
-                    maximum: self.options.resources.max_part_bytes,
-                };
-                let written = if styles {
-                    drop(file);
-                    let mut budget = budget;
-                    crate::styles::write_styles(
-                        &mut budget,
-                        bank.and_then(crabxl_core::Workbook::style_catalog)
-                            .ok_or_else(|| invalid("Missing canonical style catalog"))?,
-                        crate::StyleWritePolicy::RetainExplicit,
-                    )
-                    .map_err(|cause| io_error("Cannot rewrite source stylesheet", cause))?;
-                    budget
-                        .inner
-                        .flush()
-                        .map_err(|cause| io_error("Cannot flush source stylesheet", cause))?;
-                    Ok(budget.bytes)
-                } else if theme {
-                    drop(file);
-                    let mut budget = budget;
-                    let bytes = bank.and_then(crabxl_core::Workbook::theme).map_or(
-                        crate::default_theme::DEFAULT_THEME.as_bytes(),
-                        crabxl_core::Theme::bytes,
-                    );
-                    budget
-                        .write_all(bytes)
-                        .map_err(|cause| io_error("Cannot rewrite source theme", cause))?;
-                    budget
-                        .inner
-                        .flush()
-                        .map_err(|cause| io_error("Cannot flush source theme", cause))?;
-                    Ok(budget.bytes)
-                } else if chartsheet {
-                    let mut xml = XmlStream::new(
-                        BufReader::with_capacity(self.options.resources.input_buffer_bytes, file),
-                        part.name.to_string(),
-                        self.options
-                            .resources
-                            .max_metadata_bytes
-                            .min(self.options.resources.max_part_bytes),
-                        self.options.resources,
-                    );
-                    let original = crate::drawing::read_chartsheet(&mut xml)?;
-                    let root = feature_plans
-                        .get(part.name.as_ref())
-                        .and_then(|plan| plan.features.chartsheet.clone())
-                        .unwrap_or(original);
-                    let uri = crate::drawing::chartsheet_namespace(&root)?;
-                    let mut budget = budget;
-                    crate::drawing::write_chartsheet(
-                        &mut budget,
-                        Some(root),
-                        feature_plans
-                            .get(part.name.as_ref())
-                            .and_then(|plan| plan.output.refs.drawing.as_deref()),
-                        uri,
-                    )
-                    .map_err(|cause| io_error("Cannot rewrite chartsheet", cause))?;
-                    budget
-                        .flush()
-                        .map_err(|cause| io_error("Cannot flush chartsheet", cause))?;
-                    Ok(budget.bytes)
-                } else if worksheet {
-                    patch_worksheet(
-                        file,
-                        budget,
-                        &part.name,
-                        WorksheetRewrite {
-                            data_only,
-                            metadata_counts,
-                            patches: self.patches.get(part.name.as_ref()),
-                            limits: self.options.resources,
-                            formula_attributes: self.options.formula_attributes,
-                            views: view_patch,
-                            printing: print_patch,
-                            features: feature_plans
+                let written = {
+                    let write_affected = |target: &mut dyn Write| -> Result<u64> {
+                        let budget = PartOutput {
+                            // Batch XML event fragments before feeding the compressor.
+                            // The fixed buffer fits the operation's 64 KiB work reserve.
+                            inner: BufWriter::with_capacity(64 * 1024, target),
+                            bytes: 0,
+                            maximum: self.options.resources.max_part_bytes,
+                        };
+                        let written = if styles {
+                            drop(file);
+                            let mut budget = budget;
+                            crate::styles::write_styles(
+                                &mut budget,
+                                bank.and_then(crabxl_core::Workbook::style_catalog)
+                                    .ok_or_else(|| invalid("Missing canonical style catalog"))?,
+                                crate::StyleWritePolicy::RetainExplicit,
+                            )
+                            .map_err(|cause| io_error("Cannot rewrite source stylesheet", cause))?;
+                            budget.inner.flush().map_err(|cause| {
+                                io_error("Cannot flush source stylesheet", cause)
+                            })?;
+                            Ok(budget.bytes)
+                        } else if theme {
+                            drop(file);
+                            let mut budget = budget;
+                            let bytes = bank.and_then(crabxl_core::Workbook::theme).map_or(
+                                crate::default_theme::DEFAULT_THEME.as_bytes(),
+                                crabxl_core::Theme::bytes,
+                            );
+                            budget
+                                .write_all(bytes)
+                                .map_err(|cause| io_error("Cannot rewrite source theme", cause))?;
+                            budget
+                                .inner
+                                .flush()
+                                .map_err(|cause| io_error("Cannot flush source theme", cause))?;
+                            Ok(budget.bytes)
+                        } else if chartsheet {
+                            let mut xml = XmlStream::new(
+                                BufReader::with_capacity(
+                                    self.options.resources.input_buffer_bytes,
+                                    file,
+                                ),
+                                part.name.to_string(),
+                                self.options
+                                    .resources
+                                    .max_metadata_bytes
+                                    .min(self.options.resources.max_part_bytes),
+                                self.options.resources,
+                            );
+                            let original = crate::drawing::read_chartsheet(&mut xml)?;
+                            let root = feature_plans
                                 .get(part.name.as_ref())
-                                .map(|plan| (&*plan.features, &plan.output.refs)),
-                            hyperlinks: hyperlink,
-                            invalidate_caches: dirty,
-                            keep_model_caches: self.keep_model_caches,
-                            model,
-                            catalog: bank.and_then(crabxl_core::Workbook::style_catalog),
-                            epoch,
-                            iso_dates: self.dates.1,
-                            non_finite: self.options.non_finite,
-                            copying: false,
-                            checked_rows: self.checked_rows.get(part.name.as_ref())
-                                == Some(&(
-                                    self.options.resources.max_xml_event_bytes,
-                                    self.options.resources.max_cell_bytes,
-                                )),
-                        },
-                    )
-                } else if workbook {
-                    patch_workbook(
-                        file,
-                        budget,
-                        &part.name,
-                        WorkbookRewrite {
-                            date_1904: epoch == DateEpoch::Mac1904,
-                            limits: self.options.resources,
-                            invalidate_caches: dirty,
-                            active,
-                            visibility: &self.visibility_patches,
-                            names: &self.name_patches,
-                            order: self.catalog_order.as_deref(),
-                            membership,
-                            features: feature_save.workbook.as_deref(),
-                            pivot_caches: &feature_save.pivot_caches,
-                            external_refs: feature_save.external_refs.as_deref(),
-                        },
-                    )
-                } else if shared_strings {
-                    patch_shared_strings(file, budget, &part.name, self.options.resources)
-                } else {
-                    patch_package_graph(
-                        file,
-                        budget,
-                        &part.name,
-                        PackageGraphRewrite {
-                            chains: if dirty {
-                                &self.calc_chain_parts
-                            } else {
-                                &empty_chains
-                            },
-                            limits: self.options.resources,
-                            membership,
-                            relationships_added,
-                            additions: &catalog_parts,
-                            features: Some(&feature_save),
-                        },
-                    )
-                }
-                .map_err(|error| error.with_part(part.name.as_ref()))?;
+                                .and_then(|plan| plan.features.chartsheet.clone())
+                                .unwrap_or(original);
+                            let uri = crate::drawing::chartsheet_namespace(&root)?;
+                            let mut budget = budget;
+                            crate::drawing::write_chartsheet(
+                                &mut budget,
+                                Some(root),
+                                feature_plans
+                                    .get(part.name.as_ref())
+                                    .and_then(|plan| plan.output.refs.drawing.as_deref()),
+                                uri,
+                            )
+                            .map_err(|cause| io_error("Cannot rewrite chartsheet", cause))?;
+                            budget
+                                .flush()
+                                .map_err(|cause| io_error("Cannot flush chartsheet", cause))?;
+                            Ok(budget.bytes)
+                        } else if worksheet {
+                            patch_worksheet(
+                                file,
+                                budget,
+                                &part.name,
+                                WorksheetRewrite {
+                                    data_only,
+                                    metadata_counts,
+                                    patches: self.patches.get(part.name.as_ref()),
+                                    limits: self.options.resources,
+                                    formula_attributes: self.options.formula_attributes,
+                                    views: view_patch,
+                                    printing: print_patch,
+                                    features: feature_plans
+                                        .get(part.name.as_ref())
+                                        .map(|plan| (&*plan.features, &plan.output.refs)),
+                                    hyperlinks: hyperlink,
+                                    invalidate_caches: dirty,
+                                    keep_model_caches: self.keep_model_caches,
+                                    model,
+                                    catalog: bank.and_then(crabxl_core::Workbook::style_catalog),
+                                    epoch,
+                                    iso_dates: self.dates.1,
+                                    non_finite: self.options.non_finite,
+                                    copying: false,
+                                    checked_rows: self.checked_rows.get(part.name.as_ref())
+                                        == Some(&(
+                                            self.options.resources.max_xml_event_bytes,
+                                            self.options.resources.max_cell_bytes,
+                                        )),
+                                },
+                            )
+                        } else if workbook {
+                            patch_workbook(
+                                file,
+                                budget,
+                                &part.name,
+                                WorkbookRewrite {
+                                    date_1904: epoch == DateEpoch::Mac1904,
+                                    limits: self.options.resources,
+                                    invalidate_caches: dirty,
+                                    active,
+                                    visibility: &self.visibility_patches,
+                                    names: &self.name_patches,
+                                    order: self.catalog_order.as_deref(),
+                                    membership,
+                                    features: feature_save.workbook.as_deref(),
+                                    pivot_caches: &feature_save.pivot_caches,
+                                    external_refs: feature_save.external_refs.as_deref(),
+                                },
+                            )
+                        } else if shared_strings {
+                            patch_shared_strings(file, budget, &part.name, self.options.resources)
+                        } else {
+                            patch_package_graph(
+                                file,
+                                budget,
+                                &part.name,
+                                PackageGraphRewrite {
+                                    chains: if dirty {
+                                        &self.calc_chain_parts
+                                    } else {
+                                        &empty_chains
+                                    },
+                                    limits: self.options.resources,
+                                    membership,
+                                    relationships_added,
+                                    additions: &catalog_parts,
+                                    features: Some(&feature_save),
+                                },
+                            )
+                        };
+                        written.map_err(|error| error.with_part(part.name.as_ref()))
+                    };
+                    if let Some(packed) = packed.as_mut() {
+                        write_affected(packed)?
+                    } else {
+                        zip.write_stream(
+                            part.name.as_ref(),
+                            crate::writer::compression_options(options.compression_level)
+                                .large_file(
+                                    self.options.resources.max_part_bytes >= u64::from(u32::MAX),
+                                ),
+                            "Cannot start affected XML part",
+                            write_affected,
+                        )?
+                    }
+                };
                 if let Some(packed) = packed {
-                    packed.finish_into(&mut zip, &part.name).map_err(|error| {
-                        io_error("Cannot write affected XML part", error)
-                            .with_part(part.name.as_ref())
-                    })?;
+                    zip.finish_parallel(packed, &part.name, "Cannot write affected XML part")?;
                 }
                 total = total - u128::from(part.uncompressed_bytes) + u128::from(written);
                 if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
@@ -781,15 +826,7 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                             .with_part(part.name.as_ref()));
                     }
                 }
-                let file = self
-                    .book
-                    .archive
-                    .by_index(index)
-                    .map_err(|error| zip_error("Cannot reopen original part", error))?;
-                zip.raw_copy_file(file).map_err(|error| {
-                    zip_error("Cannot copy original compressed part", error)
-                        .with_part(part.name.as_ref())
-                })?;
+                zip.raw_copy(&mut self.book.archive, index, part.name.as_ref())?;
                 stats.copied_parts += 1;
             }
         }
@@ -809,15 +846,17 @@ impl<R: Read + Seek> WorkbookEditor<R> {
             if bytes.len() > self.options.resources.max_part_bytes {
                 return Err(limit("New feature part exceeds configured limit").with_part(name));
             }
-            zip.start_file(
+            zip.write_stream(
                 name,
                 crate::writer::compression_options(options.compression_level)
                     .large_file(bytes.len() >= u64::from(u32::MAX)),
-            )
-            .map_err(|cause| zip_error("Cannot start new feature part", cause))?;
-            bytes
-                .write_to(&mut zip)
-                .map_err(|cause| io_error("Cannot write new feature part", cause))?;
+                "Cannot write new feature part",
+                |mut target| {
+                    bytes
+                        .write_to(&mut target)
+                        .map_err(|cause| io_error("Cannot write new feature part", cause))
+                },
+            )?;
             total += u128::from(bytes.len());
             if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
                 return Err(limit("Created feature package exceeds configured limit"));
@@ -840,13 +879,12 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                     "New hyperlink relationship part exceeds configured limit",
                 ));
             }
-            zip.start_file(
+            zip.write_bytes(
                 part.as_str(),
                 crate::writer::compression_options(options.compression_level),
-            )
-            .map_err(|cause| zip_error("Cannot start new hyperlink relationships", cause))?;
-            zip.write_all(bytes)
-                .map_err(|cause| io_error("Cannot write new hyperlink relationships", cause))?;
+                bytes,
+                "Cannot write new hyperlink relationships",
+            )?;
             total += bytes.len() as u128;
             if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
                 return Err(limit("Created hyperlink package exceeds configured limit"));
@@ -856,43 +894,44 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         }
         for added in &catalog_parts {
             let bank = bank.ok_or_else(|| invalid("Missing canonical catalog owner"))?;
-            zip.start_file(
+            let budget_bytes = zip.write_stream(
                 &added.part,
                 crate::writer::compression_options(options.compression_level)
                     .large_file(self.options.resources.max_part_bytes >= u64::from(u32::MAX)),
-            )
-            .map_err(|cause| {
-                zip_error("Cannot start created catalog part", cause).with_part(&added.part)
-            })?;
-            let mut budget = PartOutput {
-                inner: BufWriter::with_capacity(64 * 1024, &mut zip),
-                bytes: 0,
-                maximum: self.options.resources.max_part_bytes,
-            };
-            match added.kind {
-                catalog_parts::CatalogKind::Styles => crate::styles::write_styles(
-                    &mut budget,
-                    bank.style_catalog()
-                        .ok_or_else(|| invalid("Missing canonical stylesheet"))?,
-                    crate::StyleWritePolicy::RetainExplicit,
-                )
-                .map_err(|cause| io_error("Cannot create source stylesheet", cause))?,
-                catalog_parts::CatalogKind::Theme => budget
-                    .write_all(bank.theme().map_or(
-                        crate::default_theme::DEFAULT_THEME.as_bytes(),
-                        crabxl_core::Theme::bytes,
-                    ))
-                    .map_err(|cause| io_error("Cannot create source theme", cause))?,
-            }
-            budget
-                .flush()
-                .map_err(|cause| io_error("Cannot flush created catalog", cause))?;
-            total += u128::from(budget.bytes);
+                "Cannot start created catalog part",
+                |target| {
+                    let mut budget = PartOutput {
+                        inner: BufWriter::with_capacity(64 * 1024, target),
+                        bytes: 0,
+                        maximum: self.options.resources.max_part_bytes,
+                    };
+                    match added.kind {
+                        catalog_parts::CatalogKind::Styles => crate::styles::write_styles(
+                            &mut budget,
+                            bank.style_catalog()
+                                .ok_or_else(|| invalid("Missing canonical stylesheet"))?,
+                            crate::StyleWritePolicy::RetainExplicit,
+                        )
+                        .map_err(|cause| io_error("Cannot create source stylesheet", cause))?,
+                        catalog_parts::CatalogKind::Theme => budget
+                            .write_all(bank.theme().map_or(
+                                crate::default_theme::DEFAULT_THEME.as_bytes(),
+                                crabxl_core::Theme::bytes,
+                            ))
+                            .map_err(|cause| io_error("Cannot create source theme", cause))?,
+                    }
+                    budget
+                        .flush()
+                        .map_err(|cause| io_error("Cannot flush created catalog", cause))?;
+                    Ok(budget.bytes)
+                },
+            )?;
+            total += u128::from(budget_bytes);
             if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
                 return Err(limit("Created catalog package exceeds configured limit"));
             }
             stats.created_parts += 1;
-            stats.rewritten_xml_bytes += budget.bytes;
+            stats.rewritten_xml_bytes += budget_bytes;
         }
         if let Some((membership, bank)) = membership {
             for created in membership.created.values() {
@@ -920,136 +959,131 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                     .transpose()
                     .map_err(|error| io_error("Cannot start parallel compression", error))?
                 };
-                if packed.is_none() {
-                    zip.start_file(
-                        &created.part,
-                        crate::writer::compression_options(options.compression_level).large_file(
-                            self.options.resources.max_part_bytes >= u64::from(u32::MAX),
-                        ),
-                    )
-                    .map_err(|cause| {
-                        zip_error("Cannot start created worksheet", cause).with_part(&created.part)
-                    })?;
-                }
                 let bytes = {
-                    let target: &mut dyn Write = match packed.as_mut() {
-                        Some(packed) => packed,
-                        None => &mut zip,
-                    };
-                    let mut output = PartOutput {
-                        inner: BufWriter::with_capacity(64 * 1024, target),
-                        bytes: 0,
-                        maximum: self.options.resources.max_part_bytes,
-                    };
-                    if created.kind == SheetKind::ChartSheet {
-                        let source = if let Some(root) = feature_plans
-                            .get(created.part.as_str())
-                            .and_then(|plan| plan.features.chartsheet.clone())
-                        {
-                            Some(root)
-                        } else if let Some(index) = created.template {
-                            let part = self.book.sheets()[index].part().to_owned();
-                            let mut xml = self.book.part_stream(&part)?;
-                            Some(crate::drawing::read_chartsheet(&mut xml)?)
-                        } else {
-                            None
+                    let mut write_created = |target: &mut dyn Write| -> Result<u64> {
+                        let mut output = PartOutput {
+                            inner: BufWriter::with_capacity(64 * 1024, target),
+                            bytes: 0,
+                            maximum: self.options.resources.max_part_bytes,
                         };
-                        crate::drawing::write_chartsheet(
-                            &mut output,
-                            source,
-                            feature_plans
+                        if created.kind == SheetKind::ChartSheet {
+                            let source = if let Some(root) = feature_plans
                                 .get(created.part.as_str())
-                                .and_then(|plan| plan.output.refs.drawing.as_deref()),
-                            membership.namespace(),
-                        )
-                        .map_err(|cause| io_error("Cannot create chartsheet", cause))?;
-                        output
-                            .flush()
-                            .map_err(|cause| io_error("Cannot flush chartsheet", cause))?;
-                        output.bytes
-                    } else if let Some(index) = created.template {
-                        let part = self
-                            .book
-                            .sheets()
-                            .get(index)
-                            .ok_or_else(|| invalid("Missing copied worksheet template"))?
-                            .part()
-                            .to_owned();
-                        let input = self.book.archive.by_name(&part).map_err(|cause| {
-                            zip_error("Cannot reopen copied worksheet template", cause)
-                        })?;
-                        let empty_features = crabxl_core::SheetFeatures::default();
-                        let empty_refs = crate::features::sheet::PartRefs::default();
-                        patch_worksheet(
-                            input,
-                            output,
-                            &part,
-                            WorksheetRewrite {
-                                data_only,
-                                metadata_counts,
-                                patches: None,
-                                limits: self.options.resources,
-                                formula_attributes: self.options.formula_attributes,
-                                views: sheet.sheet_views(),
-                                printing: sheet.print_settings(),
-                                // Copies carry the features planned by the loaded workbook.
-                                features: Some(
-                                    feature_plans
-                                        .get(created.part.as_str())
-                                        .map_or((&empty_features, &empty_refs), |plan| {
-                                            (&*plan.features, &plan.output.refs)
-                                        }),
-                                ),
-                                hyperlinks: hyperlink_plans
+                                .and_then(|plan| plan.features.chartsheet.clone())
+                            {
+                                Some(root)
+                            } else if let Some(index) = created.template {
+                                let part = self.book.sheets()[index].part().to_owned();
+                                let mut xml = self.book.part_stream(&part)?;
+                                Some(crate::drawing::read_chartsheet(&mut xml)?)
+                            } else {
+                                None
+                            };
+                            crate::drawing::write_chartsheet(
+                                &mut output,
+                                source,
+                                feature_plans
                                     .get(created.part.as_str())
-                                    .map(|(_, plan)| (sheet.hyperlinks(), plan)),
-                                invalidate_caches: true,
-                                keep_model_caches: self.keep_model_caches,
-                                model: Some(sheet),
-                                catalog: bank.style_catalog(),
-                                epoch,
-                                iso_dates: self.dates.1,
-                                non_finite: self.options.non_finite,
-                                copying: true,
-                                checked_rows: false,
-                            },
-                        )?
+                                    .and_then(|plan| plan.output.refs.drawing.as_deref()),
+                                membership.namespace(),
+                            )
+                            .map_err(|cause| io_error("Cannot create chartsheet", cause))?;
+                            output
+                                .flush()
+                                .map_err(|cause| io_error("Cannot flush chartsheet", cause))?;
+                            Ok(output.bytes)
+                        } else if let Some(index) = created.template {
+                            let part = self
+                                .book
+                                .sheets()
+                                .get(index)
+                                .ok_or_else(|| invalid("Missing copied worksheet template"))?
+                                .part()
+                                .to_owned();
+                            let input = self.book.archive.by_name(&part).map_err(|cause| {
+                                zip_error("Cannot reopen copied worksheet template", cause)
+                            })?;
+                            let empty_features = crabxl_core::SheetFeatures::default();
+                            let empty_refs = crate::features::sheet::PartRefs::default();
+                            patch_worksheet(
+                                input,
+                                output,
+                                &part,
+                                WorksheetRewrite {
+                                    data_only,
+                                    metadata_counts,
+                                    patches: None,
+                                    limits: self.options.resources,
+                                    formula_attributes: self.options.formula_attributes,
+                                    views: sheet.sheet_views(),
+                                    printing: sheet.print_settings(),
+                                    // Copies carry the features planned by the loaded workbook.
+                                    features: Some(
+                                        feature_plans
+                                            .get(created.part.as_str())
+                                            .map_or((&empty_features, &empty_refs), |plan| {
+                                                (&*plan.features, &plan.output.refs)
+                                            }),
+                                    ),
+                                    hyperlinks: hyperlink_plans
+                                        .get(created.part.as_str())
+                                        .map(|(_, plan)| (sheet.hyperlinks(), plan)),
+                                    invalidate_caches: true,
+                                    keep_model_caches: self.keep_model_caches,
+                                    model: Some(sheet),
+                                    catalog: bank.style_catalog(),
+                                    epoch,
+                                    iso_dates: self.dates.1,
+                                    non_finite: self.options.non_finite,
+                                    copying: true,
+                                    checked_rows: false,
+                                },
+                            )
+                        } else {
+                            crate::loaded_codec::write_new(
+                                &mut output,
+                                sheet,
+                                bank.style_catalog(),
+                                self.options.resources,
+                                crate::loaded_codec::Encoding {
+                                    metadata_counts,
+                                    epoch,
+                                    iso_dates: self.dates.1,
+                                    non_finite: self.options.non_finite,
+                                    formula_attributes: self.options.formula_attributes,
+                                    keep_caches: self.keep_model_caches,
+                                },
+                                membership.namespace(),
+                                hyperlink_plans
+                                    .get(created.part.as_str())
+                                    .map(|(_, plan)| plan),
+                                feature_plans
+                                    .get(created.part.as_str())
+                                    .map(|plan| (&*plan.features, &plan.output.refs)),
+                            )
+                            .map_err(|error| error.with_part(&created.part))?;
+                            output.flush().map_err(|cause| {
+                                io_error("Cannot flush created worksheet", cause)
+                            })?;
+                            Ok(output.bytes)
+                        }
+                    };
+                    if let Some(packed) = packed.as_mut() {
+                        write_created(packed)?
                     } else {
-                        crate::loaded_codec::write_new(
-                            &mut output,
-                            sheet,
-                            bank.style_catalog(),
-                            self.options.resources,
-                            crate::loaded_codec::Encoding {
-                                metadata_counts,
-                                epoch,
-                                iso_dates: self.dates.1,
-                                non_finite: self.options.non_finite,
-                                formula_attributes: self.options.formula_attributes,
-                                keep_caches: self.keep_model_caches,
-                            },
-                            membership.namespace(),
-                            hyperlink_plans
-                                .get(created.part.as_str())
-                                .map(|(_, plan)| plan),
-                            feature_plans
-                                .get(created.part.as_str())
-                                .map(|plan| (&*plan.features, &plan.output.refs)),
-                        )
-                        .map_err(|error| error.with_part(&created.part))?;
-                        output
-                            .flush()
-                            .map_err(|cause| io_error("Cannot flush created worksheet", cause))?;
-                        output.bytes
+                        zip.write_stream(
+                            &created.part,
+                            crate::writer::compression_options(options.compression_level)
+                                .large_file(
+                                    self.options.resources.max_part_bytes >= u64::from(u32::MAX),
+                                ),
+                            "Cannot start created worksheet",
+                            write_created,
+                        )?
                     }
                 };
                 if let Some(packed) = packed {
-                    packed
-                        .finish_into(&mut zip, &created.part)
-                        .map_err(|error| {
-                            io_error("Cannot write created worksheet", error)
-                                .with_part(&created.part)
-                        })?;
+                    zip.finish_parallel(packed, &created.part, "Cannot write created worksheet")?;
                 }
                 total += u128::from(bytes);
                 if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
@@ -1059,25 +1093,233 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 stats.rewritten_xml_bytes += bytes;
             }
         }
-        let mut output = zip
-            .finish()
-            .map_err(|error| zip_error("Cannot finish edited package", error))?;
-        output
-            .flush()
-            .map_err(|error| io_error("Cannot flush edited package", error))?;
         if let Some(active) = active {
             self.active_patch = Some(match self.active_patch {
                 Some(ActivePatch::Deferred(_)) => ActivePatch::Deferred(active.requested_index),
                 _ => ActivePatch::Visible(active.requested_index as usize),
             });
         }
-        Ok((output, stats))
+        Ok((zip, stats))
     }
     /// Save to a path atomically: the target is replaced only after the
     /// complete package is written and flushed, and is unchanged on failure.
     /// Saving over the source path is safe. See [`crate::write_atomically`].
     pub fn save_path(&mut self, path: impl AsRef<Path>, options: SaveOptions) -> Result<SaveStats> {
-        crate::write_atomically(path, |file| Ok(self.save(file, options)?.1))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.save_with_models_path(path, options, None, 0, false)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            crate::write_atomically(path, |file| Ok(self.save(file, options)?.1))
+        }
+    }
+}
+
+enum SaveZip<W: Write + Seek> {
+    Zip(Box<ZipWriter<BufWriter<W>>>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Direct {
+        zip: Option<crate::direct_zip::DirectZip>,
+        level: u8,
+    },
+}
+
+impl<W: Write + Seek> SaveZip<W> {
+    fn set_raw_comment(&mut self, comment: Vec<u8>) -> Result<()> {
+        match self {
+            Self::Zip(zip) => zip
+                .set_raw_comment(comment.into_boxed_slice())
+                .map_err(|error| zip_error("Cannot preserve ZIP archive comment", error)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct { zip, .. } => {
+                if let Some(direct) = zip.as_mut() {
+                    direct.set_raw_comment(comment);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_bytes(
+        &mut self,
+        name: &str,
+        options: zip::write::SimpleFileOptions,
+        bytes: &[u8],
+        context: &'static str,
+    ) -> Result<()> {
+        match self {
+            Self::Zip(zip) => {
+                zip.start_file(name, options)
+                    .map_err(|cause| zip_error(context, cause).with_part(name))?;
+                zip.write_all(bytes)
+                    .map_err(|cause| io_error(context, cause).with_part(name))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct { zip, level } => {
+                let direct = zip
+                    .as_mut()
+                    .ok_or_else(|| invalid("Direct save archive is unavailable"))?;
+                direct
+                    .write_part_bytes(name, *level, bytes)
+                    .map_err(|cause| io_error(context, cause).with_part(name))
+            }
+        }
+    }
+
+    fn write_stream<T>(
+        &mut self,
+        name: &str,
+        options: zip::write::SimpleFileOptions,
+        context: &'static str,
+        write: impl FnOnce(&mut dyn Write) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Zip(zip) => {
+                zip.start_file(name, options)
+                    .map_err(|cause| zip_error(context, cause).with_part(name))?;
+                write(&mut **zip)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct { zip, level } => {
+                let direct = zip
+                    .take()
+                    .ok_or_else(|| invalid("Direct save archive is unavailable"))?;
+                let mut stream = direct
+                    .start_stream(name.to_owned(), *level)
+                    .map_err(|cause| io_error(context, cause).with_part(name))?;
+                let result = write(&mut stream);
+                let finished = stream.finish();
+                match (result, finished) {
+                    (Ok(value), Ok((returned, _))) => {
+                        *zip = Some(returned);
+                        Ok(value)
+                    }
+                    (Err(err), _) => Err(err),
+                    (Ok(_), Err(cause)) => Err(io_error(context, cause).with_part(name)),
+                }
+            }
+        }
+    }
+
+    fn raw_copy<R: Read + Seek>(
+        &mut self,
+        archive: &mut zip::ZipArchive<R>,
+        index: usize,
+        name: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Zip(zip) => {
+                let file = archive
+                    .by_index(index)
+                    .map_err(|error| zip_error("Cannot reopen original part", error))?;
+                zip.raw_copy_file(file).map_err(|error| {
+                    zip_error("Cannot copy original compressed part", error).with_part(name)
+                })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct { zip, level } => {
+                let method = {
+                    let raw = archive
+                        .by_index_raw(index)
+                        .map_err(|error| zip_error("Cannot reopen original part", error))?;
+                    match raw.compression() {
+                        zip::CompressionMethod::Stored => Some(0u16),
+                        zip::CompressionMethod::Deflated => Some(8u16),
+                        _ => None,
+                    }
+                };
+                if let Some(method) = method {
+                    let mut raw = archive
+                        .by_index_raw(index)
+                        .map_err(|error| zip_error("Cannot reopen original part", error))?;
+                    let crc32 = raw.crc32();
+                    let compressed = raw.compressed_size();
+                    let uncompressed = raw.size();
+                    let direct = zip
+                        .as_mut()
+                        .ok_or_else(|| invalid("Direct save archive is unavailable"))?;
+                    direct
+                        .write_raw_entry(name, method, crc32, compressed, uncompressed, &mut raw)
+                        .map_err(|error| {
+                            io_error("Cannot copy original compressed part", error).with_part(name)
+                        })
+                } else {
+                    let mut file = archive
+                        .by_index(index)
+                        .map_err(|error| zip_error("Cannot reopen original part", error))?;
+                    let direct = zip
+                        .take()
+                        .ok_or_else(|| invalid("Direct save archive is unavailable"))?;
+                    let returned = direct
+                        .write_streamed_reader(name.to_owned(), *level, &mut file)
+                        .map_err(|error| {
+                            io_error("Cannot copy original part", error).with_part(name)
+                        })?;
+                    *zip = Some(returned);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn finish_parallel(
+        &mut self,
+        packed: crate::parallel_deflate::ParallelDeflate,
+        name: &str,
+        context: &'static str,
+    ) -> Result<()> {
+        match self {
+            Self::Zip(zip) => packed
+                .finish_into(&mut **zip, name)
+                .map_err(|error| io_error(context, error).with_part(name)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct { zip, .. } => {
+                let direct = zip
+                    .as_mut()
+                    .ok_or_else(|| invalid("Direct save archive is unavailable"))?;
+                packed
+                    .finish_into_direct(direct, name)
+                    .map_err(|error| io_error(context, error).with_part(name))
+            }
+        }
+    }
+
+    fn finish_writer(self) -> Result<W> {
+        match self {
+            Self::Zip(zip) => {
+                let mut buffered = zip
+                    .finish()
+                    .map_err(|error| zip_error("Cannot finish edited package", error))?;
+                buffered
+                    .flush()
+                    .map_err(|error| io_error("Cannot flush edited package", error))?;
+                let mut output = buffered
+                    .into_inner()
+                    .map_err(|error| io_error("Cannot flush edited package", error.into_error()))?;
+                output
+                    .flush()
+                    .map_err(|error| io_error("Cannot flush edited package", error))?;
+                Ok(output)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct { .. } => Err(invalid("Direct save archive cannot return a writer")),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_path(self) -> Result<()> {
+        match self {
+            Self::Direct { zip, .. } => {
+                let direct = zip.ok_or_else(|| invalid("Direct save archive is unavailable"))?;
+                direct
+                    .finish()
+                    .map_err(|error| io_error("Cannot finish edited package", error))
+            }
+            Self::Zip(_) => Err(invalid(
+                "Buffered ZIP archive cannot finish as a direct path",
+            )),
+        }
     }
 }
 

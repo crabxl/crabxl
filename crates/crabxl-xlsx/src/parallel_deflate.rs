@@ -151,6 +151,24 @@ impl ParallelDeflate {
         zip.raw_copy_file_rename(entry, name)
             .map_err(io::Error::other)
     }
+    /// Finish the stream and write its already-deflated payload directly into `DirectZip`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_into_direct(
+        mut self,
+        zip: &mut crate::direct_zip::DirectZip,
+        name: &str,
+    ) -> io::Result<()> {
+        self.dispatch(true)?;
+        while self.written < self.sent {
+            self.receive()?;
+        }
+        let crc = self.crc.clone().finalize();
+        self.output.flush()?;
+        let mut file = self.output.get_ref().try_clone()?;
+        file.seek(SeekFrom::Start(self.header))?;
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        zip.write_raw_entry(name, 8, crc, self.compressed, self.size, &mut reader)
+    }
 }
 impl Write for ParallelDeflate {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
