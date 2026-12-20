@@ -750,6 +750,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         };
         let id = self.sheets[index].id;
         let result = (|| -> Result<()> {
+            self.rebalance()?;
             let mut incoming = Worksheet::new(
                 self.bank.sheet(id)?.name(),
                 EditLimits {
@@ -782,6 +783,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         })();
         if let Err(error) = result {
             self.sheets[index].created_spool = Some(spool);
+            let _ = self.rebalance();
             return Err(error);
         }
         self.sheets[index].loaded = true;
