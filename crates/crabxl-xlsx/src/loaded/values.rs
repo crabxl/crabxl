@@ -13,6 +13,22 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             Err(values) => values,
         };
         if values.iter().any(|value| value.temporal_value().is_some()) {
+            let created_ready = self.editor.styles_are_dirty()
+                && self.bank.style_catalog().is_some()
+                && !self.editor.book.has_shared_strings()
+                && self
+                    .sheets
+                    .iter()
+                    .find(|source| source.id == id)
+                    .is_some_and(|source| {
+                        source.kind == crate::SheetKind::Worksheet && source.original.is_none()
+                    });
+            if created_ready {
+                let row = self.bank.sheet_mut(id)?.append(values)?;
+                self.editor.created_values_dirty(id);
+                self.editor.styles_changed();
+                return Ok(row);
+            }
             self.prepare_style_edit()?;
             self.sheet(id)?;
             let row = self.edit_structure_when(id, |sheet| sheet.append(values), |_| true)?;

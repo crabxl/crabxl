@@ -229,12 +229,16 @@ impl fmt::Display for Text {
 }
 impl From<&str> for Text {
     fn from(text: &str) -> Self {
-        Self(Box::new(CellText::new(text)))
+        Self(Box::new(CellText::from_str_inline(text)))
     }
 }
 impl From<String> for Text {
     fn from(text: String) -> Self {
-        Self(Box::new(CellText::new(text)))
+        Self(Box::new(if text.len() <= 22 {
+            CellText::from_str_inline(&text)
+        } else {
+            CellText::new(text)
+        }))
     }
 }
 
@@ -553,9 +557,13 @@ value_from! {
     },
     f32 => |v| Value::Number(Number(NumberRepr::Float(f64::from(v)))),
     f64 => |v| Value::Number(Number(NumberRepr::Float(v))),
-    &str => |v| Value::Text(Text(Box::new(CellText::new(v)))),
-    String => |v| Value::Text(Text(Box::new(CellText::new(v)))),
-    &String => |v| Value::Text(Text(Box::new(CellText::new(v.as_str())))),
+    &str => |v| Value::Text(Text(Box::new(CellText::from_str_inline(v)))),
+    String => |v| Value::Text(Text(Box::new(if v.len() <= 22 {
+        CellText::from_str_inline(&v)
+    } else {
+        CellText::new(v)
+    }))),
+    &String => |v| Value::Text(Text(Box::new(CellText::from_str_inline(v.as_str())))),
     Text => |v| Value::Text(v),
     Number => |v| Value::Number(v),
     Temporal => |v| Value::Temporal(v),

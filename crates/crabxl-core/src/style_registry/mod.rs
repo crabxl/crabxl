@@ -375,6 +375,7 @@ pub struct StyleRegistry {
     payload_bytes: usize,
     reserved_number_ids: Vec<u32>,
     next_number_id: u64,
+    default_temporal: [Option<(StyleId, usize, [usize; 6])>; 4],
 }
 impl StyleRegistry {
     /// Create the normal style, two required fills and one named/base record.
@@ -395,6 +396,7 @@ impl StyleRegistry {
             payload_bytes: 0,
             reserved_number_ids: Vec::new(),
             next_number_id: 164,
+            default_temporal: [None; 4],
         };
         for fill in [
             Fill::default(),

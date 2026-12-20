@@ -340,6 +340,29 @@ impl StyleRegistry {
         kind: crate::DateKind,
         maximum: usize,
     ) -> Result<StyleId> {
+        let kind_index = match kind {
+            crate::DateKind::Date => 0,
+            crate::DateKind::DateTime => 1,
+            crate::DateKind::Time => 2,
+            crate::DateKind::Duration => 3,
+        };
+        let counts = [
+            self.catalog.fonts.len(),
+            self.catalog.fills.len(),
+            self.catalog.borders.len(),
+            self.catalog.number_formats.len(),
+            self.catalog.cell_formats.len(),
+            self.catalog.named_styles.len(),
+        ];
+        if base == StyleId::new(0)
+            && let Some((id, cached_bytes, cached_counts)) = self.default_temporal[kind_index]
+            && cached_counts == counts
+        {
+            if cached_bytes > maximum.min(self.limits.max_bytes) {
+                return Err(limit());
+            }
+            return Ok(id);
+        }
         let format = self
             .catalog
             .cell_format(base)
@@ -350,8 +373,12 @@ impl StyleRegistry {
             .and_then(crate::classify_number_format)
             .is_some()
         {
-            if self.memory_bytes() > maximum.min(self.limits.max_bytes) {
+            let mem = self.memory_bytes();
+            if mem > maximum.min(self.limits.max_bytes) {
                 return Err(limit());
+            }
+            if base == StyleId::new(0) {
+                self.default_temporal[kind_index] = Some((base, mem, counts));
             }
             return Ok(base);
         }
@@ -360,7 +387,19 @@ impl StyleRegistry {
             Some(id) => id,
             None => self.register_number_format_with_limit(code.into(), maximum)?,
         };
-        self.register_format_with_number_format_limit(base, number, maximum)
+        let id = self.register_format_with_number_format_limit(base, number, maximum)?;
+        if base == StyleId::new(0) {
+            let new_counts = [
+                self.catalog.fonts.len(),
+                self.catalog.fills.len(),
+                self.catalog.borders.len(),
+                self.catalog.number_formats.len(),
+                self.catalog.cell_formats.len(),
+                self.catalog.named_styles.len(),
+            ];
+            self.default_temporal[kind_index] = Some((id, self.memory_bytes(), new_counts));
+        }
+        Ok(id)
     }
     /// Intern a number-format override, retaining all other format properties and
     /// component IDs. The override explicitly applies its number format.

@@ -70,6 +70,7 @@ impl StyleRegistry {
             payload_bytes,
             reserved_number_ids: Vec::new(),
             next_number_id: 164,
+            default_temporal: [None; 4],
         };
         if value.memory_bytes().saturating_add(
             value

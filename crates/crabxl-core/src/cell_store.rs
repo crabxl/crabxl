@@ -7,7 +7,7 @@ use std::{
 };
 
 type Key = (u32, u32);
-const BLOCK_CELLS: usize = 128;
+const BLOCK_CELLS: usize = 512;
 const BLOCK_BYTES: usize = 512;
 
 #[derive(Default)]
@@ -69,7 +69,15 @@ impl CellStore {
             Err(_) => growth(block.len(), block.capacity()),
         }
     }
+    #[inline]
     pub(crate) fn append_growth(&self, count: usize) -> (usize, usize) {
+        if count == 0 {
+            return (0, 0);
+        }
+        // Fast path: all incoming cells fit in the current tail block without reallocation.
+        if self.tail_len > 0 && self.tail_len + count <= self.tail_capacity {
+            return (0, 0);
+        }
         let (mut len, mut capacity) = (self.tail_len, self.tail_capacity);
         let mut retained = 0usize;
         let mut peak = 0usize;

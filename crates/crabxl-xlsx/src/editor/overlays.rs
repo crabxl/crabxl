@@ -74,6 +74,9 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     pub(crate) fn theme_is_dirty(&self) -> bool {
         self.theme_dirty
     }
+    pub(crate) fn styles_are_dirty(&self) -> bool {
+        self.styles_dirty
+    }
     pub(crate) fn theme_changed(&mut self) {
         self.theme_dirty = true;
     }
