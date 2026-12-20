@@ -69,7 +69,7 @@ pub enum StyleWritePolicy {
 #[derive(Clone, Debug)]
 pub struct WriteOptions {
     /// ZIP level 0..=9: 0 stores without compression; 1..=9 uses Deflate.
-    /// None retains the backend default (6). Worksheets of 4 MiB or more are
+    /// None uses level 1 (fast Deflate). Worksheets of 4 MiB or more are
     /// compressed on up to 4 threads on native targets.
     pub compression_level: Option<u8>,
     /// Owned temporary files are created here; None uses the system directory.
@@ -448,14 +448,17 @@ pub(crate) fn validate_compression_level(level: Option<u8>) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) const DEFAULT_COMPRESSION_LEVEL: u8 = 1;
+
 pub(crate) fn compression_options(level: Option<u8>) -> SimpleFileOptions {
+    let resolved = level.unwrap_or(DEFAULT_COMPRESSION_LEVEL);
     SimpleFileOptions::default()
-        .compression_method(if level == Some(0) {
+        .compression_method(if resolved == 0 {
             zip::CompressionMethod::Stored
         } else {
             zip::CompressionMethod::Deflated
         })
-        .compression_level(level.filter(|level| *level != 0).map(i64::from))
+        .compression_level((resolved != 0).then_some(i64::from(resolved)))
 }
 fn state(message: &str) -> Error {
     Error::new(ErrorKind::InvalidState, message)

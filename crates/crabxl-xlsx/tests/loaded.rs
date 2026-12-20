@@ -2161,7 +2161,7 @@ fn preserving_overlays_share_lazy_models_and_failed_mutations_leave_both_states_
     let mut duration_parts = original.clone();
     let xml = String::from_utf8(duration_parts.remove("xl/worksheets/sheet1.xml").unwrap())
         .unwrap()
-        .replacen("<c r=\"A1\"", "<c r=\"A1\" t=\"d\"", 1)
+        .replacen("<c ", "<c t=\"d\" ", 1)
         .replacen("<v>0</v>", "<v>PT1H</v>", 1);
     duration_parts.insert("xl/worksheets/sheet1.xml".into(), xml.into_bytes());
     let mut book = LoadedWorkbook::with_options(
@@ -2178,7 +2178,7 @@ fn preserving_overlays_share_lazy_models_and_failed_mutations_leave_both_states_
             .into_inner(),
     );
     let xml = String::from_utf8(saved["xl/worksheets/sheet1.xml"].clone()).unwrap();
-    assert!(xml.contains("<c r=\"A2\"") && !xml.contains("PT1H"));
+    assert!(xml.contains("<row r=\"2\"><c") && !xml.contains("PT1H"));
     // The same source fixture checks graph rejection before loading/mutation.
     for (from, to) in [
         (
@@ -2496,7 +2496,8 @@ fn date_options_change_the_saved_epoch_and_date_storage() {
         let parts = parts(target.into_inner());
         let text = |name: &str| String::from_utf8(parts[name].clone()).unwrap();
         let sheet = text("xl/worksheets/sheet1.xml");
-        let cell = sheet[sheet.find("r=\"A10\"").unwrap()..].to_owned();
+        let row = sheet[sheet.find("<row r=\"10\">").unwrap()..].to_owned();
+        let cell = row[row.find("<c").unwrap()..].to_owned();
         (
             text("xl/workbook.xml"),
             cell[..cell.find("</c>").unwrap()].to_owned(),

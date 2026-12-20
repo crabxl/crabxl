@@ -977,14 +977,11 @@ fn date_serials_formats_and_epoch_flags_are_encoded_consistently() {
         } else {
             [59.5, 61.5, 1462.5, 45351.5]
         };
-        for (column, serial) in serials.into_iter().enumerate() {
-            assert!(xml.contains(&format!(
-                "<c r=\"{}1\" s=\"1\"><v>{serial:?}</v></c>",
-                (b'A' + column as u8) as char
-            )));
+        for serial in serials {
+            assert!(xml.contains(&format!("<c s=\"1\"><v>{serial:?}</v></c>")));
         }
-        assert!(xml.contains("<c r=\"E1\" s=\"2\"><v>0.5</v></c>"));
-        assert!(xml.contains("<c r=\"F1\" s=\"3\"><v>-1.5</v></c>"));
+        assert!(xml.contains("<c s=\"2\"><v>0.5</v></c>"));
+        assert!(xml.contains("<c s=\"3\"><v>-1.5</v></c>"));
         xml.clear();
         zip.by_name("xl/workbook.xml")
             .unwrap()

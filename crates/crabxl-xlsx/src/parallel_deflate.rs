@@ -80,7 +80,7 @@ impl ParallelDeflate {
         let header = local_header(0, 0, 0).len() as u64;
         output.write_all(&vec![0; header as usize])?;
         let (done, results) = channel::<Done>();
-        let level = u32::from(level.unwrap_or(6));
+        let level = u32::from(level.unwrap_or(crate::writer::DEFAULT_COMPRESSION_LEVEL));
         Ok(Self {
             output,
             buffer: Vec::with_capacity(CHUNK),
@@ -315,9 +315,11 @@ mod tests {
         let mut read = Vec::new();
         entry.read_to_end(&mut read).unwrap();
         assert_eq!(read, data);
-        // Within a few percent of one-thread level 6 output.
-        let mut single =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+        // Within a few percent of one-thread output at the default compression level.
+        let mut single = flate2::write::DeflateEncoder::new(
+            Vec::new(),
+            flate2::Compression::new(u32::from(crate::writer::DEFAULT_COMPRESSION_LEVEL)),
+        );
         single.write_all(&data).unwrap();
         let single = single.finish().unwrap().len() as u64;
         assert!(

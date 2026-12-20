@@ -399,11 +399,13 @@ impl<'a> Plain<'a> {
     /// The general path's bytes for this cell, appended without per-write limit
     /// checks; the row limit is checked once the cell is complete.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn write(
         self,
         buffer: &mut RowBuffer,
         address: crabxl_core::CellAddress,
         row: &[u8],
+        omit_ref: bool,
         style: u32,
         epoch: crabxl_core::DateEpoch,
         date_styles: DateStyleIds,
@@ -421,7 +423,15 @@ impl<'a> Plain<'a> {
                 data: std::mem::take(data),
                 maximum: buffer.maximum,
             };
-            let result = self.write_unbounded(&mut exact, address, row, style, epoch, date_styles);
+            let result = self.write_unbounded(
+                &mut exact,
+                address,
+                row,
+                omit_ref,
+                style,
+                epoch,
+                date_styles,
+            );
             buffer.data = exact.data;
             return result;
         }
@@ -434,23 +444,29 @@ impl<'a> Plain<'a> {
             data.try_reserve_exact(wanted - data.len())
                 .map_err(io::Error::other)?;
         }
-        self.write_vec(data, address, row, style, epoch, date_styles)
+        self.write_vec(data, address, row, omit_ref, style, epoch, date_styles)
     }
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn write_vec(
         self,
         data: &mut Vec<u8>,
         address: crabxl_core::CellAddress,
         row: &[u8],
+        omit_ref: bool,
         style: u32,
         epoch: crabxl_core::DateEpoch,
         date_styles: DateStyleIds,
     ) -> io::Result<()> {
-        let (letters, start) = column_letters(address.column.get());
-        data.extend_from_slice(b"<c r=\"");
-        data.extend_from_slice(&letters[start..]);
-        data.extend_from_slice(row);
-        data.push(b'"');
+        if omit_ref {
+            data.extend_from_slice(b"<c");
+        } else {
+            let (letters, start) = column_letters(address.column.get());
+            data.extend_from_slice(b"<c r=\"");
+            data.extend_from_slice(&letters[start..]);
+            data.extend_from_slice(row);
+            data.push(b'"');
+        }
         let effective_style = match self {
             Self::Date(date) => date_styles.for_kind(date.kind()).get(),
             _ => style,
@@ -529,21 +545,27 @@ impl<'a> Plain<'a> {
         Ok(())
     }
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn write_unbounded(
         self,
         output: &mut impl Write,
         address: crabxl_core::CellAddress,
         row: &[u8],
+        omit_ref: bool,
         style: u32,
         epoch: crabxl_core::DateEpoch,
         date_styles: DateStyleIds,
     ) -> io::Result<()> {
-        // `row` is this row's number, formatted once per row by the caller.
-        let (letters, start) = column_letters(address.column.get());
-        output.write_all(b"<c r=\"")?;
-        output.write_all(&letters[start..])?;
-        output.write_all(row)?;
-        output.write_all(b"\"")?;
+        if omit_ref {
+            output.write_all(b"<c")?;
+        } else {
+            // `row` is this row's number, formatted once per row by the caller.
+            let (letters, start) = column_letters(address.column.get());
+            output.write_all(b"<c r=\"")?;
+            output.write_all(&letters[start..])?;
+            output.write_all(row)?;
+            output.write_all(b"\"")?;
+        }
         let effective_style = match self {
             Self::Date(date) => date_styles.for_kind(date.kind()).get(),
             _ => style,
@@ -755,13 +777,18 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             crate::dimension_codec::write_row_attributes(buffer, dimension)?;
         }
         buffer.write_all(b">")?;
+        let mut expected_column = 0u32;
         for cell in cells {
+            let column = cell.address.column.get();
+            let omit_ref = column == expected_column;
+            expected_column = column + 1;
             let style_id = cell.style.get();
             if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles) {
                 plain.write(
                     buffer,
                     cell.address,
                     row_digits,
+                    omit_ref,
                     style_id,
                     epoch,
                     date_styles,
@@ -772,9 +799,13 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             let style = styles
                 .resolved_style(cell, date_styles)
                 .map_err(io::Error::other)?;
-            buffer.write_all(b"<c r=\"")?;
-            write_address(buffer, cell.address)?;
-            buffer.write_all(b"\"")?;
+            if omit_ref {
+                buffer.write_all(b"<c")?;
+            } else {
+                buffer.write_all(b"<c r=\"")?;
+                write_address(buffer, cell.address)?;
+                buffer.write_all(b"\"")?;
+            }
             if style != 0 {
                 buffer.write_all(b" s=\"")?;
                 write_integer(buffer, i64::from(style))?;

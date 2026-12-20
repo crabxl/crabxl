@@ -257,21 +257,38 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 .collect();
             for part in sources {
                 let mut xml = self.book.part_stream(&part)?;
+                let mut next_row = 0u32;
+                let mut current_row = 0u32;
+                let mut next_column = 0u32;
                 loop {
                     let frame = xml.next()?;
                     match frame.event {
                         Event::Start(e)
                             if frame.scope == Scope::Spreadsheet
+                                && frame.depth == 3
+                                && e.local_name().as_ref() == "row" =>
+                        {
+                            current_row = super::worksheet_xml::unsigned_attribute(&e, b"r")?
+                                .and_then(|value| value.checked_sub(1))
+                                .unwrap_or(next_row);
+                            next_row = current_row.saturating_add(1);
+                            next_column = 0;
+                        }
+                        Event::Start(e) | Event::Empty(e)
+                            if frame.scope == Scope::Spreadsheet
                                 && frame.depth == 4
                                 && e.local_name().as_ref() == "c" =>
                         {
-                            let address = attribute(&e, b"r")?
+                            let address = match attribute(&e, b"r")?
                                 .map(|value| value.parse::<CellAddress>())
-                                .transpose()?;
-                            if address.is_some_and(|address| {
-                                self.patches.get(&part).is_some_and(|patches| {
-                                    patches.contains_key(&(address.row.get(), address.column.get()))
-                                })
+                                .transpose()?
+                            {
+                                Some(address) => address,
+                                None => CellAddress::new(current_row, next_column)?,
+                            };
+                            next_column = address.column.get().saturating_add(1);
+                            if self.patches.get(&part).is_some_and(|patches| {
+                                patches.contains_key(&(address.row.get(), address.column.get()))
                             }) {
                                 continue;
                             }

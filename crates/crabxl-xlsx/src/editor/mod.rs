@@ -160,7 +160,7 @@ impl Default for EditorOptions {
 pub struct SaveOptions {
     /// ZIP level 0..=9 for rewritten parts; 0 stores without compression.
     /// Copied entries retain their original compressed bytes.
-    /// None retains the backend default (6). Rewritten worksheets of 4 MiB or
+    /// None uses level 1 (fast Deflate). Rewritten worksheets of 4 MiB or
     /// more are compressed on up to 4 threads through a system temporary file.
     pub compression_level: Option<u8>,
     /// Decompress unchanged parts to a bounded sink and validate CRC before raw
