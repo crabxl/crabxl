@@ -1412,27 +1412,96 @@ impl<'a> RowCells<'a> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn can_fast_write(&self, room: usize) -> bool {
+        self.next_column == self.expected_column
+            && self.next_column < crabxl_core::MAX_COLUMNS
+            && self.count < self.maximum_cells
+            && self.buffer.data.capacity() - self.buffer.data.len() >= room
+            && room <= self.buffer.maximum - self.buffer.data.len()
+    }
+
+    #[inline(always)]
+    fn advance_fast(&mut self) {
+        self.count += 1;
+        self.next_column += 1;
+        self.expected_column = self.next_column;
+    }
+
     /// Write an unstyled integer cell at the current column.
     #[inline]
     pub fn integer(&mut self, value: i64) -> Result<()> {
+        if self.can_fast_write(40) {
+            self.advance_fast();
+            let data = &mut self.buffer.data;
+            data.extend_from_slice(b"<c><v>");
+            let mut buf = itoa::Buffer::new();
+            data.extend_from_slice(buf.format(value).as_bytes());
+            data.extend_from_slice(b"</v></c>");
+            return Ok(());
+        }
         self.write_plain(Plain::Integer(value), 0)
     }
 
     /// Write an unstyled floating-point cell at the current column.
     #[inline]
     pub fn number(&mut self, value: f64) -> Result<()> {
+        if value.is_finite() && self.can_fast_write(48) {
+            self.advance_fast();
+            let data = &mut self.buffer.data;
+            data.extend_from_slice(b"<c><v>");
+            write_float_vec(data, value);
+            data.extend_from_slice(b"</v></c>");
+            return Ok(());
+        }
         self.write_plain(Plain::Number(value), 0)
     }
 
     /// Write an unstyled boolean cell at the current column.
     #[inline]
     pub fn boolean(&mut self, value: bool) -> Result<()> {
+        if self.can_fast_write(24) {
+            self.advance_fast();
+            self.buffer.data.extend_from_slice(if value {
+                b"<c t=\"b\"><v>1</v></c>"
+            } else {
+                b"<c t=\"b\"><v>0</v></c>"
+            });
+            return Ok(());
+        }
         self.write_plain(Plain::Boolean(value), 0)
     }
 
     /// Write an unstyled inline-string cell at the current column.
     #[inline]
     pub fn text(&mut self, value: &str) -> Result<()> {
+        let len = value.len();
+        let room = len.saturating_add(64);
+        if len <= self.maximum_cell && len <= 32_767 && self.can_fast_write(room) {
+            let bytes = value.as_bytes();
+            let mut mask = 0u8;
+            for &byte in bytes {
+                mask |= TEXT_CLASS[byte as usize];
+            }
+            if mask == 0 {
+                let preserve = bytes
+                    .first()
+                    .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                    || bytes
+                        .last()
+                        .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+                self.advance_fast();
+                let data = &mut self.buffer.data;
+                data.extend_from_slice(if preserve {
+                    b"<c t=\"inlineStr\"><is><t xml:space=\"preserve\">"
+                } else {
+                    b"<c t=\"inlineStr\"><is><t>"
+                });
+                data.extend_from_slice(bytes);
+                data.extend_from_slice(b"</t></is></c>");
+                return Ok(());
+            }
+        }
         self.write_plain(Plain::Text(value), 0)
     }
 

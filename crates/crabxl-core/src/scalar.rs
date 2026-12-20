@@ -21,8 +21,14 @@ enum TextStorage {
         len: u8,
         bytes: [u8; INLINE_TEXT_CAPACITY],
     },
-    Owned(Box<str>),
-    Shared(Arc<str>),
+    Owned {
+        value: Box<str>,
+        sst_index: u32,
+    },
+    Shared {
+        value: Arc<str>,
+        sst_index: u32,
+    },
     Indexed(Box<IndexedText>),
 }
 
@@ -41,7 +47,10 @@ impl CellText {
             return Self::from_str_inline(&boxed);
         }
         Self {
-            value: TextStorage::Owned(boxed),
+            value: TextStorage::Owned {
+                value: boxed,
+                sst_index: u32::MAX,
+            },
         }
     }
     /// Own a string slice, storing short strings inline without a second heap allocation.
@@ -57,7 +66,10 @@ impl CellText {
             };
         }
         Self {
-            value: TextStorage::Owned(value.into()),
+            value: TextStorage::Owned {
+                value: value.into(),
+                sst_index: u32::MAX,
+            },
         }
     }
     /// Borrow the original text.
@@ -67,8 +79,8 @@ impl CellText {
             TextStorage::Inline { len, bytes } => {
                 std::str::from_utf8(&bytes[..*len as usize]).unwrap_or("")
             }
-            TextStorage::Owned(value) => value,
-            TextStorage::Shared(value) => value,
+            TextStorage::Owned { value, .. } => value,
+            TextStorage::Shared { value, .. } => value,
             TextStorage::Indexed(indexed) => match &indexed.value {
                 IndexedTextStorage::Owned(value) => value,
                 IndexedTextStorage::Shared(value) => value,
@@ -79,7 +91,10 @@ impl CellText {
     /// remains independent of the source table/cache lifetime.
     pub fn from_shared(value: Arc<str>) -> Self {
         Self {
-            value: TextStorage::Shared(value),
+            value: TextStorage::Shared {
+                value,
+                sst_index: u32::MAX,
+            },
         }
     }
     /// The zero-based index in the source workbook's shared-string table, if known.
@@ -88,10 +103,14 @@ impl CellText {
     /// within the same source workbook and text projection.
     pub fn shared_string_index(&self) -> Option<u64> {
         match &self.value {
+            TextStorage::Inline { .. } => None,
+            TextStorage::Owned { sst_index, .. } | TextStorage::Shared { sst_index, .. } => {
+                (*sst_index != u32::MAX).then_some(u64::from(*sst_index))
+            }
             TextStorage::Indexed(indexed) if indexed.shared_string_index != u64::MAX => {
                 Some(indexed.shared_string_index)
             }
-            _ => None,
+            TextStorage::Indexed(_) => None,
         }
     }
     /// Record the source workbook's shared-string index.
@@ -100,10 +119,36 @@ impl CellText {
     /// `u64::MAX` is not a valid index and clears the provenance.
     pub fn set_shared_string_index(&mut self, index: u64) {
         if index == u64::MAX {
-            if let TextStorage::Indexed(indexed) = &mut self.value {
-                indexed.shared_string_index = u64::MAX;
+            match &mut self.value {
+                TextStorage::Inline { .. } => {}
+                TextStorage::Owned { sst_index, .. } | TextStorage::Shared { sst_index, .. } => {
+                    *sst_index = u32::MAX;
+                }
+                TextStorage::Indexed(indexed) => indexed.shared_string_index = u64::MAX,
             }
             return;
+        }
+        if let Ok(small) = u32::try_from(index)
+            && small != u32::MAX
+        {
+            match &mut self.value {
+                TextStorage::Owned { sst_index, .. } | TextStorage::Shared { sst_index, .. } => {
+                    *sst_index = small;
+                    return;
+                }
+                TextStorage::Inline { len, bytes } => {
+                    let s = std::str::from_utf8(&bytes[..*len as usize]).unwrap_or("");
+                    self.value = TextStorage::Owned {
+                        value: s.into(),
+                        sst_index: small,
+                    };
+                    return;
+                }
+                TextStorage::Indexed(indexed) => {
+                    indexed.shared_string_index = index;
+                    return;
+                }
+            }
         }
         match &mut self.value {
             TextStorage::Indexed(indexed) => indexed.shared_string_index = index,
@@ -120,8 +165,8 @@ impl CellText {
                         let s = std::str::from_utf8(&bytes[..len as usize]).unwrap_or("");
                         IndexedTextStorage::Owned(s.into())
                     }
-                    TextStorage::Owned(value) => IndexedTextStorage::Owned(value),
-                    TextStorage::Shared(value) => IndexedTextStorage::Shared(value),
+                    TextStorage::Owned { value, .. } => IndexedTextStorage::Owned(value),
+                    TextStorage::Shared { value, .. } => IndexedTextStorage::Shared(value),
                     TextStorage::Indexed(indexed) => indexed.value,
                 };
                 *slot = TextStorage::Indexed(Box::new(IndexedText {
@@ -139,8 +184,8 @@ impl CellText {
                 let s = std::str::from_utf8(&bytes[..len as usize]).unwrap_or("");
                 s.into()
             }
-            TextStorage::Owned(value) => value,
-            TextStorage::Shared(value) => value.as_ref().into(),
+            TextStorage::Owned { value, .. } => value,
+            TextStorage::Shared { value, .. } => value.as_ref().into(),
             TextStorage::Indexed(indexed) => match indexed.value {
                 IndexedTextStorage::Owned(value) => value,
                 IndexedTextStorage::Shared(value) => value.as_ref().into(),
@@ -152,8 +197,10 @@ impl CellText {
     pub fn memory_bytes(&self) -> usize {
         match &self.value {
             TextStorage::Inline { .. } => size_of::<Self>(),
-            TextStorage::Owned(value) => size_of::<Self>() + value.len(),
-            TextStorage::Shared(value) => size_of::<Self>() + value.len() + 2 * size_of::<usize>(),
+            TextStorage::Owned { value, .. } => size_of::<Self>() + value.len(),
+            TextStorage::Shared { value, .. } => {
+                size_of::<Self>() + value.len() + 2 * size_of::<usize>()
+            }
             TextStorage::Indexed(indexed) => {
                 size_of::<Self>()
                     + size_of::<IndexedText>()
@@ -393,5 +440,14 @@ mod tests {
         let utf8 = CellText::from_str_inline("こんにちは"); // 15 UTF-8 bytes
         assert_eq!(utf8.as_str(), "こんにちは");
         assert_eq!(utf8.memory_bytes(), size_of::<CellText>());
+
+        let mut shared = CellText::from_shared(Arc::from("North"));
+        let shared_bytes = shared.memory_bytes();
+        shared.set_shared_string_index(42);
+        assert_eq!(shared.shared_string_index(), Some(42));
+        assert_eq!(shared.memory_bytes(), shared_bytes);
+        shared.set_shared_string_index(u64::from(u32::MAX) + 5);
+        assert_eq!(shared.shared_string_index(), Some(u64::from(u32::MAX) + 5));
+        assert_eq!(shared.as_str(), "North");
     }
 }
