@@ -129,17 +129,34 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     bytes = rest;
                     break;
                 }
-                let ((header, raw, inline), consumed) = crate::xml::worker_cell_token(
-                    bytes,
-                    context.max_event_bytes,
-                    context.max_cell_bytes,
-                    true,
-                )?;
-                bytes = &bytes[consumed..];
-                let header = CellHeader::buffered(header, index, next_column, row_digits)?;
-                if inline != matches!(header.kind, ScalarKind::InlineText) {
-                    return None;
-                }
+                // A cell without a value, as `<c r="C42" s="0"/>`, is blank.
+                let tag_end = memchr::memchr(b'>', bytes)?;
+                let blank = (bytes.starts_with(b"<c ") || bytes.starts_with(b"<c/"))
+                    && bytes[tag_end - 1] == b'/';
+                let (header, raw) = if blank {
+                    if tag_end + 1 > context.max_event_bytes {
+                        return None;
+                    }
+                    let header = &bytes[1..tag_end - 1];
+                    bytes = &bytes[tag_end + 1..];
+                    (
+                        CellHeader::buffered(header, index, next_column, row_digits)?,
+                        None,
+                    )
+                } else {
+                    let ((header, raw, inline), consumed) = crate::xml::worker_cell_token(
+                        bytes,
+                        context.max_event_bytes,
+                        context.max_cell_bytes,
+                        true,
+                    )?;
+                    bytes = &bytes[consumed..];
+                    let header = CellHeader::buffered(header, index, next_column, row_digits)?;
+                    if inline != matches!(header.kind, ScalarKind::InlineText) {
+                        return None;
+                    }
+                    (header, Some(raw))
+                };
                 let address = header.address;
                 if address.row != index || address.column.get() < next_column {
                     return None;
@@ -149,6 +166,14 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     continue;
                 }
                 let kind = context.date_kind(header.style)?;
+                let Some(raw) = raw else {
+                    cells.push(crabxl_core::Cell {
+                        address,
+                        style: header.style,
+                        value: crabxl_core::CellValue::Empty,
+                    });
+                    continue;
+                };
                 let value = raw.trim_ascii();
                 let date = |value| {
                     date_value(
@@ -599,6 +624,45 @@ mod tests {
             xml.extend_from_slice(tag);
             xml.extend_from_slice(b"><v>1</v></c></row>");
             assert!(parse_block(&xml, &context(false)).is_none());
+        }
+    }
+
+    #[test]
+    fn self_closing_cells_are_blank_cells() {
+        let xml = r#"<row r="42"><c r="A42" s="1"><v>1</v></c><c r="C42" s="1"/><c/><c r="E42" t="s" /></row>"#;
+        let block = parse_block(xml.as_bytes(), &context(false)).unwrap();
+        let cells: Vec<_> = block[0]
+            .cells
+            .iter()
+            .map(|cell| {
+                (
+                    cell.address.to_string(),
+                    cell.style.get(),
+                    cell.value.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                ("A42".into(), 1, CellValue::Integer(1)),
+                ("C42".into(), 1, CellValue::Empty),
+                ("D42".into(), 0, CellValue::Empty),
+                ("E42".into(), 0, CellValue::Empty),
+            ]
+        );
+        let mut validator = context(false);
+        validator.validate_only = true;
+        assert_eq!(
+            parse_block(xml.as_bytes(), &validator).unwrap()[0].bytes,
+            xml.len()
+        );
+        for xml in [
+            r#"<row r="1"><c r="B1"/><c r="A1"/></row>"#,
+            r#"<row r="1"><c r="A1" cm="1"/></row>"#,
+            r#"<row r="1"><cx r="A1"/></row>"#,
+        ] {
+            assert_eq!(rows(xml, false), None, "{xml}");
         }
     }
 
