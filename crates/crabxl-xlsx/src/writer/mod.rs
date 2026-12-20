@@ -148,6 +148,8 @@ struct StoredSheet {
     id: usize,
     name: String,
     file: NamedSpool,
+    #[cfg(not(target_arch = "wasm32"))]
+    compressed_level: Option<u8>,
     visibility: crabxl_core::SheetVisibility,
     relationships: Option<Vec<u8>>,
     relationship_spool: Option<NamedSpool>,
@@ -155,10 +157,121 @@ struct StoredSheet {
     live_insert: Option<(u64, bool)>,
     features: Option<Box<crate::features::package::SheetOutput>>,
 }
+enum SheetOutput {
+    Raw(BufWriter<NamedSpool>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Deflate(Box<crate::parallel_deflate::DeflateSpool>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Transitioning,
+}
+impl SheetOutput {
+    fn raw_mut(&mut self) -> io::Result<&mut BufWriter<NamedSpool>> {
+        match self {
+            Self::Raw(raw) => Ok(raw),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deflate(_) | Self::Transitioning => Err(io::Error::other(
+                "Cannot rewrite worksheet header after rows are compressed",
+            )),
+        }
+    }
+    fn path_bytes(&self) -> usize {
+        match self {
+            Self::Raw(raw) => raw.get_ref().path_bytes(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deflate(spool) => spool.path_bytes(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Transitioning => 0,
+        }
+    }
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Raw(raw) => raw.capacity(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deflate(spool) => spool.capacity(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Transitioning => 0,
+        }
+    }
+    fn into_file(self) -> Option<NamedSpool> {
+        match self {
+            Self::Raw(raw) => Some(raw.into_parts().0),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deflate(spool) => Some(spool.into_file()),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Transitioning => None,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish(self) -> io::Result<(NamedSpool, Option<u8>)> {
+        match self {
+            Self::Raw(raw) => raw
+                .into_inner()
+                .map(|file| (file, None))
+                .map_err(io::IntoInnerError::into_error),
+            Self::Deflate(spool) => spool.finish().map(|(file, level)| (file, Some(level))),
+            Self::Transitioning => Err(io::Error::other("Worksheet spool is unavailable")),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn finish(self) -> io::Result<NamedSpool> {
+        match self {
+            Self::Raw(raw) => raw.into_inner().map_err(io::IntoInnerError::into_error),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn upgrade_to_deflate(&mut self, level: u8, buffer_bytes: usize) -> io::Result<()> {
+        use std::io::Read;
+        if !matches!(self, Self::Raw(_)) {
+            return Ok(());
+        }
+        let Self::Raw(raw) = std::mem::replace(self, Self::Transitioning) else {
+            unreachable!()
+        };
+        let mut file = raw.into_inner().map_err(io::IntoInnerError::into_error)?;
+        file.rewind()?;
+        let mut header = Vec::new();
+        file.read_to_end(&mut header)?;
+        file.rewind()?;
+        file.set_spool_len(0)?;
+        let mut spool = crate::parallel_deflate::DeflateSpool::new(file, level, buffer_bytes)?;
+        spool.write_all(&header)?;
+        *self = Self::Deflate(Box::new(spool));
+        Ok(())
+    }
+}
+impl Write for SheetOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Raw(raw) => raw.write(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deflate(spool) => spool.write(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Transitioning => Err(io::Error::other("Worksheet spool is unavailable")),
+        }
+    }
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Raw(raw) => raw.write_all(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deflate(spool) => spool.write_all(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Transitioning => Err(io::Error::other("Worksheet spool is unavailable")),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Raw(raw) => raw.flush(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Deflate(spool) => spool.flush(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Transitioning => Ok(()),
+        }
+    }
+}
 struct ActiveSheet {
     id: usize,
     name: String,
-    output: BufWriter<NamedSpool>,
+    output: SheetOutput,
     bytes: u64,
     last_row: Option<RowIndex>,
     footer: Option<Vec<u8>>,

@@ -78,10 +78,11 @@ impl WorkbookWriter {
             .as_mut()
             .ok_or_else(|| state("No active worksheet"))?;
         let rewrite = (|| -> io::Result<()> {
-            active.output.seek(std::io::SeekFrom::Start(0))?;
-            active.output.write_all(&header)?;
-            active.output.flush()?;
-            active.output.get_mut().set_spool_len(bytes)
+            let raw = active.output.raw_mut()?;
+            raw.seek(std::io::SeekFrom::Start(0))?;
+            raw.write_all(&header)?;
+            raw.flush()?;
+            raw.get_mut().set_spool_len(bytes)
         })();
         if let Err(error) = rewrite {
             self.poisoned = true;
@@ -186,10 +187,11 @@ impl WorkbookWriter {
             .as_mut()
             .ok_or_else(|| state("No active worksheet"))?;
         let rewrite = (|| -> io::Result<()> {
-            active.output.seek(std::io::SeekFrom::Start(0))?;
-            active.output.write_all(&header)?;
-            active.output.flush()?;
-            active.output.get_mut().set_spool_len(bytes)
+            let raw = active.output.raw_mut()?;
+            raw.seek(std::io::SeekFrom::Start(0))?;
+            raw.write_all(&header)?;
+            raw.flush()?;
+            raw.get_mut().set_spool_len(bytes)
         })();
         if let Err(error) = rewrite {
             self.poisoned = true;
@@ -737,12 +739,11 @@ impl WorkbookWriter {
             .as_mut()
             .ok_or_else(|| state("No active worksheet"))?;
         let rewrite = (|| -> io::Result<()> {
-            active
-                .output
-                .seek(std::io::SeekFrom::Start(active.header_prefix_bytes))?;
-            active.output.write_all(&header.data)?;
-            active.output.flush()?;
-            active.output.get_mut().set_spool_len(bytes)
+            let raw = active.output.raw_mut()?;
+            raw.seek(std::io::SeekFrom::Start(active.header_prefix_bytes))?;
+            raw.write_all(&header.data)?;
+            raw.flush()?;
+            raw.get_mut().set_spool_len(bytes)
         })();
         if let Err(cause) = rewrite {
             self.poisoned = true;

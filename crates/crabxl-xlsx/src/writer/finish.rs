@@ -110,8 +110,9 @@ impl WorkbookWriter {
             }
         };
         for active in self.active.take().into_iter().chain(self.paused.drain(..)) {
-            let (file, _) = active.output.into_parts();
-            cleanup(file);
+            if let Some(file) = active.output.into_file() {
+                cleanup(file);
+            }
             if let Some(events) = active.live_events {
                 cleanup(events.into_file());
             }
@@ -232,12 +233,18 @@ impl WorkbookWriter {
             let size = sheet.file.spool_len().map_err(|error| {
                 io_error("Cannot inspect worksheet temporary file", error).with_part(&part)
             })?;
-            let parallel = if sheet.live_events.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let precompressed = sheet
+                .compressed_level
+                .filter(|_| sheet.live_events.is_none());
+            #[cfg(target_arch = "wasm32")]
+            let precompressed: Option<u8> = None;
+            let parallel = if sheet.live_events.is_none() && precompressed.is_none() {
                 crate::parallel_deflate::threads(self.options.compression_level, size)
             } else {
                 None
             };
-            if parallel.is_none() {
+            if parallel.is_none() && precompressed.is_none() {
                 start_part(
                     &mut zip,
                     &part,
@@ -274,6 +281,29 @@ impl WorkbookWriter {
                 io::copy(&mut sheet.file, &mut zip)
                     .map_err(|cause| io_error("Cannot finish live worksheet footer", cause))?;
                 external
+            } else if let Some(compressed_level) = precompressed {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let target_level = self
+                        .options
+                        .compression_level
+                        .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
+                    crate::parallel_deflate::DeflateSpool::copy_into_zip(
+                        &mut sheet.file,
+                        compressed_level,
+                        target_level,
+                        &mut zip,
+                        &part,
+                        options,
+                        self.options.buffer_bytes,
+                    )
+                    .map_err(|error| {
+                        io_error("Cannot package worksheet temporary file", error).with_part(&part)
+                    })?;
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = compressed_level;
+                false
             } else if let Some(threads) = parallel {
                 let packed = (|| {
                     let mut packed = crate::parallel_deflate::ParallelDeflate::new(

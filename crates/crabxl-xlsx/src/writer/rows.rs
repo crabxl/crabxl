@@ -281,6 +281,30 @@ impl WorkbookWriter {
         {
             return Err(limit("Writer sheet byte limit exceeded").with_part(part()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if active.bytes >= 256 * 1024
+            && matches!(active.output, SheetOutput::Raw(_))
+            && active.live_events.is_none()
+            && self.live_links.is_none()
+            && self.paused.is_empty()
+            && self.options.max_metadata_bytes == usize::MAX
+            && self.options.compression_level != Some(0)
+            && crate::pool::workers() == 0
+        {
+            let level = self
+                .options
+                .compression_level
+                .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
+            if let Err(error) = active
+                .output
+                .upgrade_to_deflate(level, self.options.buffer_bytes)
+            {
+                self.poisoned = true;
+                return Err(
+                    io_error("Cannot start compressed worksheet spool", error).with_part(part())
+                );
+            }
+        }
         if let Err(error) = active.output.write_all(&self.row_buffer.data) {
             self.poisoned = true;
             return Err(io_error("Cannot spool worksheet row", error).with_part(part()));
@@ -362,15 +386,23 @@ impl WorkbookWriter {
             .active
             .take()
             .ok_or_else(|| state("No active worksheet"))?;
-        let file = active.output.into_inner().map_err(|error| {
+        #[cfg(not(target_arch = "wasm32"))]
+        let (file, compressed_level) = active.output.finish().map_err(|error| {
             self.poisoned = true;
-            io_error("Cannot flush worksheet temporary file", error.into_error())
+            io_error("Cannot flush worksheet temporary file", error)
+        })?;
+        #[cfg(target_arch = "wasm32")]
+        let file = active.output.finish().map_err(|error| {
+            self.poisoned = true;
+            io_error("Cannot flush worksheet temporary file", error)
         })?;
         self.sheets.push(StoredSheet {
             kind: crate::SheetKind::Worksheet,
             id: active.id,
             name: active.name,
             file,
+            #[cfg(not(target_arch = "wasm32"))]
+            compressed_level,
             visibility: active.visibility,
             relationships: active.relationships,
             relationship_spool,

@@ -549,7 +549,7 @@ impl WorkbookWriter {
                 .sum::<usize>()
             + self.active.as_ref().map_or(0, |sheet| {
                 sheet.name.capacity()
-                    + sheet.output.get_ref().path_bytes()
+                    + sheet.output.path_bytes()
                     + sheet.footer.as_ref().map_or(0, Vec::capacity)
                     + sheet.dimensions.heap_bytes()
             });
@@ -590,7 +590,7 @@ impl WorkbookWriter {
         self.active = Some(ActiveSheet {
             id: self.next_sheet,
             name,
-            output: BufWriter::with_capacity(self.options.buffer_bytes, file),
+            output: SheetOutput::Raw(BufWriter::with_capacity(self.options.buffer_bytes, file)),
             bytes: 0,
             last_row: None,
             dimensions: crabxl_core::SheetDimensions::default(),
