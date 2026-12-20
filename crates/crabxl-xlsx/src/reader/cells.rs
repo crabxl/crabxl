@@ -360,7 +360,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         let decoded = &mut self.decoded_cells;
         let parsed = self
             .xml
-            .buffered_scalar(|content, value| {
+            .buffered_scalar(|content, value, inline| {
                 let Some(header) = CellHeader::buffered(content, row, column, row_digits) else {
                     return Ok(None);
                 };
@@ -370,7 +370,8 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                         | ScalarKind::Boolean
                         | ScalarKind::SharedText
                         | ScalarKind::InlineText
-                ) || !options.includes(header.address)
+                ) || inline != matches!(header.kind, ScalarKind::InlineText)
+                    || !options.includes(header.address)
                     // Text that XML forbids fails on the event path, with its error.
                     || (matches!(header.kind, ScalarKind::InlineText)
                         && crate::encode::validate_xml_text(value).is_err())

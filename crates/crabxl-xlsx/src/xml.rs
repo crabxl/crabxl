@@ -430,7 +430,7 @@ impl<B: BufRead> XmlStream<B> {
     /// buffer. Unrecognized XML remains untouched for the normal event reader.
     pub(crate) fn buffered_scalar<T>(
         &mut self,
-        decode: impl FnOnce(&[u8], &str) -> Result<Option<T>>,
+        decode: impl FnOnce(&[u8], &str, bool) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         self.buffered_element(3, 6, cell_token, decode)
     }
@@ -439,7 +439,7 @@ impl<B: BufRead> XmlStream<B> {
         &mut self,
         decode: impl FnOnce(&str) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        self.buffered_element(1, 3, plain_shared_text_token, |_, text| decode(text))
+        self.buffered_element(1, 3, plain_shared_text_token, |_, text, _| decode(text))
     }
 
     #[inline(always)]
@@ -447,8 +447,8 @@ impl<B: BufRead> XmlStream<B> {
         &mut self,
         depth: usize,
         maximum_depth: usize,
-        recognize: impl FnOnce(&[u8], usize, usize) -> Option<(&[u8], &str, usize)>,
-        decode: impl FnOnce(&[u8], &str) -> Result<Option<T>>,
+        recognize: impl FnOnce(&[u8], usize, usize) -> Option<(CellToken<'_>, usize)>,
+        decode: impl FnOnce(&[u8], &str, bool) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         self.namespaces.before_event();
         // quick-xml retains the lexical empty start token in read_event_into's
@@ -477,11 +477,12 @@ impl<B: BufRead> XmlStream<B> {
             )
             .with_part(self.part.clone())
         })?;
-        let Some((header, value, consumed)) = recognize(bytes, maximum, self.limits.max_cell_bytes)
+        let Some(((header, value, inline), consumed)) =
+            recognize(bytes, maximum, self.limits.max_cell_bytes)
         else {
             return Ok(None);
         };
-        let value = decode(header, value)?;
+        let value = decode(header, value, inline)?;
         if value.is_some() {
             // Reader::stream preserves quick-xml offsets. The recognized XML
             // pair is balanced, unprefixed and carries no namespace declaration.
@@ -616,7 +617,7 @@ fn plain_shared_text_token(
     bytes: &[u8],
     maximum: usize,
     cell_maximum: usize,
-) -> Option<(&[u8], &str, usize)> {
+) -> Option<(CellToken<'_>, usize)> {
     if maximum < 5 || !bytes.starts_with(b"<si><t>") {
         return None;
     }
@@ -630,11 +631,16 @@ fn plain_shared_text_token(
     {
         return None;
     }
-    Some((b"", std::str::from_utf8(value).ok()?, 7 + length + 9))
+    Some((
+        (b"", std::str::from_utf8(value).ok()?, false),
+        7 + length + 9,
+    ))
 }
 
 /// A complete `<c>` with a `<v>` scalar, or a plain inline string.
-fn cell_token(bytes: &[u8], maximum: usize, cell_maximum: usize) -> Option<(&[u8], &str, usize)> {
+type CellToken<'a> = (&'a [u8], &'a str, bool);
+
+fn cell_token(bytes: &[u8], maximum: usize, cell_maximum: usize) -> Option<(CellToken<'_>, usize)> {
     worker_cell_token(bytes, maximum, cell_maximum, false)
 }
 
@@ -645,7 +651,7 @@ pub(crate) fn worker_cell_token(
     maximum: usize,
     cell_maximum: usize,
     entities: bool,
-) -> Option<(&[u8], &str, usize)> {
+) -> Option<(CellToken<'_>, usize)> {
     if maximum < 4 || !(bytes.starts_with(b"<c ") || bytes.starts_with(b"<c>")) {
         return None;
     }
@@ -657,15 +663,12 @@ pub(crate) fn worker_cell_token(
     let rest = &bytes[end + 1..];
     if let Some(value) = rest.strip_prefix(b"<v>") {
         let (value, length) = scalar_value_token(value, maximum, cell_maximum)?;
-        // An inline header over <v> must not reach the inline decoder.
-        return memchr::memmem::find(header, b"inlineStr")
-            .is_none()
-            .then_some((header, value, end + 4 + length));
+        return Some(((header, value, false), end + 4 + length));
     }
     if bytes.starts_with(b"<c ") {
         let (header, value, length) =
             inline_text_token(header, rest, maximum, cell_maximum, entities)?;
-        return Some((header, value, end + 1 + length));
+        return Some(((header, value, true), end + 1 + length));
     }
     None
 }

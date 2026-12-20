@@ -129,7 +129,7 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     bytes = rest;
                     break;
                 }
-                let (header, raw, consumed) = crate::xml::worker_cell_token(
+                let ((header, raw, inline), consumed) = crate::xml::worker_cell_token(
                     bytes,
                     context.max_event_bytes,
                     context.max_cell_bytes,
@@ -137,6 +137,9 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                 )?;
                 bytes = &bytes[consumed..];
                 let header = CellHeader::buffered(header, index, next_column, row_digits)?;
+                if inline != matches!(header.kind, ScalarKind::InlineText) {
+                    return None;
+                }
                 let address = header.address;
                 if address.row != index || address.column.get() < next_column {
                     return None;
@@ -623,6 +626,7 @@ mod tests {
             r#"<row r="1"><c r="A1" t="inlineStr"><is><t>&#65;</t></is></c></row>"#,
             r#"<row r="1"><c r="A1" t="inlineStr"><is><t>a&#13;</t></is></c></row>"#,
             r#"<row r="1"><c r="A1" t="inlineStr"><v>1</v></c></row>"#,
+            r#"<row r="1"><c z=' t="inlineStr"' t="s"><is><t>1</t></is></c></row>"#,
             r#"<row r="1"><c r="A1" s="2"/></row>"#,
             r#"<row r="1"><!-- note --></row>"#,
             r#"<row r="1" xmlns="urn:other"></row>"#,
