@@ -147,51 +147,36 @@ impl CellStore {
             .ok()
             .map(|index| &mut block[index])
     }
-    pub(crate) fn append_sorted(&mut self, cells: impl IntoIterator<Item = Cell>) {
-        let mut iter = cells.into_iter().peekable();
-        while iter.peek().is_some() {
-            if let Some(mut last) = self.blocks.last_entry()
-                && last.get().len() < BLOCK_CELLS
+    pub(crate) fn append_sorted(&mut self, mut cells: impl ExactSizeIterator<Item = Cell>) {
+        while cells.len() > 0 {
+            let mut fresh = None;
+            let block = match self.blocks.values_mut().next_back() {
+                Some(block) if block.len() < BLOCK_CELLS => block,
+                _ => fresh.insert(Vec::new()),
+            };
+            let before = block.len();
+            let count = cells.len().min(BLOCK_CELLS - before);
+            self.slots += grow_to(block, before + count);
+            block.extend(cells.by_ref().take(count));
+            debug_assert!(
+                block[before..]
+                    .iter()
+                    .map(key)
+                    .try_fold(self.last, |prev, target| prev
+                        .is_none_or(|prev| target > prev)
+                        .then_some(Some(target)))
+                    .is_some()
+            );
+            self.len += block.len() - before;
+            self.last = block.last().map(key);
+            self.tail_len = block.len();
+            self.tail_capacity = block.capacity();
+            if let Some(block) = fresh
+                && let Some(first) = block.first()
             {
-                let block = last.get_mut();
-                while block.len() < BLOCK_CELLS {
-                    let Some(cell) = iter.next() else {
-                        break;
-                    };
-                    let target = key(&cell);
-                    debug_assert!(self.last.is_none_or(|prev| target > prev));
-                    self.slots += reserve_growth(block);
-                    block.push(cell);
-                    self.last = Some(target);
-                    self.len += 1;
-                }
-                self.tail_len = block.len();
-                self.tail_capacity = block.capacity();
-            } else {
-                let Some(first_cell) = iter.next() else {
-                    break;
-                };
-                let first_key = key(&first_cell);
-                debug_assert!(self.last.is_none_or(|prev| first_key > prev));
-                let mut block = vec![first_cell];
-                self.slots += 1;
-                self.last = Some(first_key);
-                self.len += 1;
-                while block.len() < BLOCK_CELLS {
-                    let Some(cell) = iter.next() else {
-                        break;
-                    };
-                    let target = key(&cell);
-                    debug_assert!(self.last.is_none_or(|prev| target > prev));
-                    self.slots += reserve_growth(&mut block);
-                    block.push(cell);
-                    self.last = Some(target);
-                    self.len += 1;
-                }
-                self.tail_first = Some(first_key);
-                self.tail_len = block.len();
-                self.tail_capacity = block.capacity();
-                self.blocks.insert(first_key, block);
+                let first = key(first);
+                self.tail_first = Some(first);
+                self.blocks.insert(first, block);
             }
         }
     }
@@ -415,6 +400,19 @@ fn growth(len: usize, capacity: usize) -> (usize, usize) {
         (0, 0)
     }
 }
+/// Grow `block` to hold `target` cells with the same capacities that pushing
+/// them one at a time gives, and return the added slots.
+fn grow_to(block: &mut Vec<Cell>, target: usize) -> usize {
+    let old = block.capacity();
+    let mut capacity = old.max(1);
+    while capacity < target {
+        capacity = next_capacity(capacity);
+    }
+    if capacity > old {
+        block.reserve_exact(capacity - block.len());
+    }
+    block.capacity() - old
+}
 fn reserve_growth(block: &mut Vec<Cell>) -> usize {
     let old = block.capacity();
     if block.len() == old {
@@ -444,6 +442,52 @@ impl IntoIterator for CellStore {
         IntoCells {
             blocks: self.blocks.into_values(),
             current: Vec::new().into_iter(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{CellAddress, CellValue, StyleId};
+
+    fn cell(row: u32, column: u32) -> Cell {
+        Cell {
+            address: CellAddress::new(row, column).unwrap(),
+            value: CellValue::Number(f64::from(row)),
+            style: StyleId::new(0),
+        }
+    }
+
+    #[test]
+    fn appending_rows_grows_blocks_like_single_inserts() {
+        for width in [1, 3, 10, 511, 512, 513, 1300] {
+            let (mut rows, mut single) = (CellStore::default(), CellStore::default());
+            for row in 0..7 {
+                let before = rows.storage_bytes();
+                let (growth, _) = rows.append_growth(width as usize);
+                rows.append_sorted((0..width).map(|column| cell(row, column)));
+                assert_eq!(rows.storage_bytes() - before, growth, "width {width}");
+                for column in 0..width {
+                    single.insert((row, column), cell(row, column));
+                }
+            }
+            assert_eq!(rows.len, single.len);
+            assert_eq!(rows.slots, single.slots);
+            assert_eq!(rows.last, single.last);
+            assert_eq!(
+                (rows.tail_len, rows.tail_capacity),
+                (single.tail_len, single.tail_capacity)
+            );
+            let capacities = |store: &CellStore| {
+                store
+                    .blocks
+                    .iter()
+                    .map(|(first, block)| (*first, block.len(), block.capacity()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(capacities(&rows), capacities(&single), "width {width}");
         }
     }
 }
