@@ -484,9 +484,48 @@ impl Calculation {
         for formula in &mut formulas {
             formula.accepted = self.accept(formula);
         }
-        self.formulas = formulas;
+        if !fixed {
+            let built = self.engine.engine_mut().build_graph_all();
+            self.engine.engine_mut().config.defer_graph_building = false;
+            // The bulk build fails on a formula the engine rejects, such as
+            // one that refers to another workbook: add them one at a time.
+            if built.is_err() {
+                for formula in &mut formulas {
+                    formula.accepted = self.accept(formula);
+                }
+            }
+        }
         self.engine.evaluate_all().map_err(failure)?;
+        // The bulk build also takes formulas that refer to themselves, which
+        // one at a time are rejected and leave their cell empty.
+        if !fixed && self.reject_self_references(&mut formulas)? {
+            self.engine.evaluate_all().map_err(failure)?;
+        }
+        self.formulas = formulas;
         Ok(())
+    }
+
+    /// Reject the formulas with a circular result that the engine rejects
+    /// one at a time. True when there was one.
+    fn reject_self_references(&mut self, formulas: &mut [Pending]) -> Result<bool> {
+        let mut rejected = false;
+        for formula in formulas.iter_mut().filter(|formula| formula.accepted) {
+            let (row, column) = position(formula.address);
+            let sheet = &self.sheets[formula.sheet];
+            if matches!(
+                self.engine.get_value(sheet, row, column),
+                Some(LiteralValue::Error(error)) if error.kind == ExcelErrorKind::Circ
+            ) && !self.accept(formula)
+            {
+                let sheet = &self.sheets[formula.sheet];
+                self.engine
+                    .set_value(sheet, row, column, LiteralValue::Empty)
+                    .map_err(failure)?;
+                formula.accepted = false;
+                rejected = true;
+            }
+        }
+        Ok(rejected)
     }
 
     /// Give the engine a formula. A formula the engine rejects, such as one
@@ -832,6 +871,24 @@ mod tests {
         calculate(&mut book, 1).unwrap();
         assert_eq!(cache(&book, id, "A1"), None);
         assert_eq!(cache(&book, id, "C1"), None);
+    }
+
+    #[test]
+    fn a_self_reference_leaves_its_dependents_calculated() {
+        let (mut book, id) = circular_book();
+        set(&mut book, id, "E1", formula("C1*2+1"));
+        calculate(&mut book, 1).unwrap();
+        assert_eq!(cache(&book, id, "E1"), Some(CellValue::Number(1.0)));
+    }
+
+    #[test]
+    fn an_external_reference_leaves_other_formulas_calculated() {
+        let mut book = Workbook::new(WorkbookLimits::default()).unwrap();
+        let id = book.create_sheet("Links").unwrap();
+        set(&mut book, id, "A1", formula("[1]Sheet1!A1+1"));
+        set(&mut book, id, "B1", formula("2+3"));
+        calculate(&mut book, 1).unwrap();
+        assert_eq!(cache(&book, id, "B1"), Some(CellValue::Number(5.0)));
     }
 
     #[test]
