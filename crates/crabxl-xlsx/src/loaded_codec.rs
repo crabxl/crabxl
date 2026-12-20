@@ -432,60 +432,82 @@ pub(crate) fn write_data<W: Write>(
         data: Vec::new(),
         maximum: limits.max_row_bytes,
     };
-    let mut cells = sheet.row_indices().peekable();
-    let mut dimensions = sheet
-        .dimensions()
-        .rows()
-        .iter()
-        .map(|row| row.index)
-        .peekable();
     let mut last = None;
-    let mut merged = crate::writer::next_merged_row(sheet, 0);
     write!(output, "<sheetData xmlns=\"{uri}\">")
         .map_err(|cause| crate::writer::io_error("Cannot start model sheetData", cause))?;
-    while cells.peek().is_some() || dimensions.peek().is_some() || merged.is_some() {
-        let Some(row) = cells
-            .peek()
-            .copied()
-            .into_iter()
-            .chain(dimensions.peek().copied())
-            .chain(merged)
-            .min()
-        else {
-            break;
-        };
-        if cells.peek() == Some(&row) {
-            cells.next();
-        }
-        if dimensions.peek() == Some(&row) {
-            dimensions.next();
-        }
-        if !sheet.merged_ranges().has_virtual_styles() {
-            encode_model_row(
+    if !sheet.merged_ranges().has_virtual_styles() {
+        let mut cells = sheet.cells().peekable();
+        let mut dimensions = sheet.dimensions().rows().iter().peekable();
+        let mut row_cells: Vec<&crabxl_core::Cell> = Vec::new();
+        while cells.peek().is_some() || dimensions.peek().is_some() {
+            let cell_row = cells.peek().map(|cell| cell.address.row);
+            let dim_row = dimensions.peek().map(|row| row.index);
+            let row = match (cell_row, dim_row) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => break,
+            };
+            row_cells.clear();
+            while let Some(cell) = cells.next_if(|cell| cell.address.row == row) {
+                row_cells.push(cell);
+            }
+            let dimension = dimensions.next_if(|d| d.index == row);
+            encode_model_row_with_dimension(
                 &mut buffer,
-                sheet,
                 row,
-                sheet.row_cells(row).map(CellView::from),
+                dimension,
+                row_cells.iter().copied().map(CellView::from),
                 catalog,
                 limits,
                 encoding,
             )?;
-        } else {
-            encode_model_row(
+            output
+                .write_all(&buffer.data)
+                .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
+            last = Some(row.get());
+        }
+    } else {
+        let mut cells = sheet.row_indices().peekable();
+        let mut dimensions = sheet
+            .dimensions()
+            .rows()
+            .iter()
+            .map(|row| row.index)
+            .peekable();
+        let mut merged = crate::writer::next_merged_row(sheet, 0);
+        while cells.peek().is_some() || dimensions.peek().is_some() || merged.is_some() {
+            let Some(row) = cells
+                .peek()
+                .copied()
+                .into_iter()
+                .chain(dimensions.peek().copied())
+                .chain(merged)
+                .min()
+            else {
+                break;
+            };
+            if cells.peek() == Some(&row) {
+                cells.next();
+            }
+            if dimensions.peek() == Some(&row) {
+                dimensions.next();
+            }
+            encode_model_row_with_dimension(
                 &mut buffer,
-                sheet,
                 row,
+                sheet.dimensions().row(row),
                 crate::writer::MergedRowCells::new(sheet, row),
                 catalog,
                 limits,
                 encoding,
             )?;
+            output
+                .write_all(&buffer.data)
+                .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
+            last = Some(row.get());
+            merged = crate::writer::next_merged_row(sheet, row.get() + 1);
         }
-        output
-            .write_all(&buffer.data)
-            .map_err(|cause| crate::writer::io_error("Cannot write model row", cause))?;
-        last = Some(row.get());
-        merged = crate::writer::next_merged_row(sheet, row.get() + 1);
     }
     if sheet.row_extent() > 0 && last.is_none_or(|row| row + 1 < sheet.row_extent()) {
         write!(output, "<row r=\"{}\"/>", sheet.row_extent())
@@ -590,10 +612,10 @@ pub(crate) fn write_new<W: Write>(
         .map_err(|cause| crate::writer::io_error("Cannot finish new model worksheet", cause))
 }
 
-fn encode_model_row<'a>(
+fn encode_model_row_with_dimension<'a>(
     buffer: &mut RowBuffer,
-    sheet: &Worksheet,
     row: crabxl_core::RowIndex,
+    dimension: Option<&crabxl_core::RowDimension>,
     cells: impl Iterator<Item = CellView<'a>> + Clone,
     catalog: Option<&StyleCatalog>,
     limits: ResourceLimits,
@@ -601,7 +623,7 @@ fn encode_model_row<'a>(
 ) -> Result<()> {
     encode_cell_views_with_dimension(
         buffer,
-        (row, sheet.dimensions().row(row)),
+        (row, dimension),
         cells,
         limits.max_cell_bytes,
         limits.max_row_cells,

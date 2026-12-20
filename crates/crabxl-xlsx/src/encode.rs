@@ -352,6 +352,7 @@ enum Plain<'a> {
     Boolean(bool),
     Text(&'a str),
     Date(&'a crabxl_core::ExcelDateTime),
+    StyledDate(&'a crabxl_core::ExcelDateTime),
 }
 const TEXT_NEED_ESCAPE: u8 = 1 << 0;
 const TEXT_PRESERVE: u8 = 1 << 1;
@@ -384,6 +385,7 @@ impl<'a> Plain<'a> {
         style: u32,
         iso_dates: bool,
         registry_styles: bool,
+        styles: &StyleContext<'_>,
     ) -> Option<Self> {
         Some(match value {
             CellValue::Empty => Self::Empty,
@@ -391,13 +393,21 @@ impl<'a> Plain<'a> {
             CellValue::Integer(value) => Self::Integer(*value),
             CellValue::Boolean(value) => Self::Boolean(*value),
             CellValue::Text(value) => Self::Text(value.as_str()),
-            CellValue::DateTime(date)
-                if registry_styles
-                    && style == 0
-                    && !iso_dates
-                    && !date.requires_serial_encoding() =>
-            {
-                Self::Date(date)
+            CellValue::DateTime(date) if !iso_dates && !date.requires_serial_encoding() => {
+                if registry_styles && style == 0 {
+                    Self::Date(date)
+                } else if matches!(styles, StyleContext::Catalog(_))
+                    && style != 0
+                    && (date.kind() == crabxl_core::DateKind::Duration
+                        || styles
+                            .number_format(style)
+                            .and_then(crabxl_core::classify_number_format)
+                            .is_some())
+                {
+                    Self::StyledDate(date)
+                } else {
+                    return None;
+                }
             }
             _ => return None,
         })
@@ -461,7 +471,7 @@ impl<'a> Plain<'a> {
                         .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
                 text_flags = (preserve, mask & TEXT_NEED_ESCAPE != 0);
             }
-            Self::Date(date) => {
+            Self::Date(date) | Self::StyledDate(date) => {
                 date_serial = date
                     .serial_in(epoch)
                     .map_err(|error| error.with_cell(address))?;
@@ -538,7 +548,7 @@ impl<'a> Plain<'a> {
                     }
                     data.extend_from_slice(b"</v></c>");
                 }
-                Self::Date(_) => {
+                Self::Date(_) | Self::StyledDate(_) => {
                     data.extend_from_slice(b"<c><v>");
                     write_date_serial_vec(data, date_serial)?;
                     data.extend_from_slice(b"</v></c>");
@@ -595,7 +605,7 @@ impl<'a> Plain<'a> {
                 }
                 data.extend_from_slice(b"</v></c>");
             }
-            Self::Date(_) => {
+            Self::Date(_) | Self::StyledDate(_) => {
                 data.extend_from_slice(b"><v>");
                 write_date_serial_vec(data, date_serial)?;
                 data.extend_from_slice(b"</v></c>");
@@ -621,7 +631,7 @@ impl<'a> Plain<'a> {
                 ))
             }
             Self::Text(text) => validate_text(text, maximum),
-            Self::Date(date) => {
+            Self::Date(date) | Self::StyledDate(date) => {
                 date.serial_in(epoch)?;
                 Ok(())
             }
@@ -760,7 +770,7 @@ impl<'a> Plain<'a> {
                 }
                 data.extend_from_slice(b"</v></c>");
             }
-            Self::Date(date) => {
+            Self::Date(date) | Self::StyledDate(date) => {
                 let serial = date.serial_in(epoch).map_err(io::Error::other)?;
                 data.extend_from_slice(b"><v>");
                 if serial.fract() == 0.0 && serial.abs() < 9_007_199_254_740_992.0 {
@@ -835,7 +845,7 @@ impl<'a> Plain<'a> {
                 }
                 output.write_all(b"</v></c>")
             }
-            Self::Date(date) => {
+            Self::Date(date) | Self::StyledDate(date) => {
                 let serial = date.serial_in(epoch).map_err(io::Error::other)?;
                 output.write_all(b"><v>")?;
                 if serial.fract() == 0.0 && serial.abs() < 9_007_199_254_740_992.0 {
@@ -968,7 +978,9 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
                 )
                 .with_cell(cell.address));
             }
-            if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles) {
+            if let Some(plain) =
+                Plain::of(cell.value, style_id, iso_dates, registry_styles, &styles)
+            {
                 plain.validate_and_write(
                     buffer,
                     cell.address,
@@ -1018,7 +1030,7 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             )
             .with_cell(cell.address));
         }
-        if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles) {
+        if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles, &styles) {
             plain
                 .validate(non_finite, maximum_cell, epoch)
                 .map_err(|error| error.with_cell(cell.address))?;
@@ -1096,7 +1108,9 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             let omit_ref = column == expected_column;
             expected_column = column + 1;
             let style_id = cell.style.get();
-            if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles) {
+            if let Some(plain) =
+                Plain::of(cell.value, style_id, iso_dates, registry_styles, &styles)
+            {
                 plain.write(
                     buffer,
                     cell.address,

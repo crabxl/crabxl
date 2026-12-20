@@ -69,46 +69,61 @@ impl WorkbookWriter {
             .id;
         self.set_sheet_visibility(id, sheet.visibility())?;
         let mut last = None;
-        let mut cells = sheet.row_indices().peekable();
-        let mut dimensions = sheet
-            .dimensions()
-            .rows()
-            .iter()
-            .map(|row| row.index)
-            .peekable();
-        let mut merged = next_merged_row(sheet, 0);
-        while cells.peek().is_some() || dimensions.peek().is_some() || merged.is_some() {
-            let Some(index) = cells
-                .peek()
-                .copied()
-                .into_iter()
-                .chain(dimensions.peek().copied())
-                .chain(merged)
-                .min()
-            else {
-                break;
-            };
-            if cells.peek() == Some(&index) {
-                cells.next();
+        if !sheet.merged_ranges().has_virtual_styles() {
+            let mut cells = sheet.cells().peekable();
+            let mut dimensions = sheet.dimensions().rows().iter().peekable();
+            let mut row_cells: Vec<&crabxl_core::Cell> = Vec::new();
+            while cells.peek().is_some() || dimensions.peek().is_some() {
+                let cell_row = cells.peek().map(|cell| cell.address.row);
+                let dim_row = dimensions.peek().map(|row| row.index);
+                let index = match (cell_row, dim_row) {
+                    (Some(a), Some(b)) => a.min(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => break,
+                };
+                row_cells.clear();
+                while let Some(cell) = cells.next_if(|cell| cell.address.row == index) {
+                    row_cells.push(cell);
+                }
+                let dimension = dimensions.next_if(|row| row.index == index);
+                self.write_cells_with_dimension(index, row_cells.iter().copied(), dimension)?;
+                last = Some(index.get());
             }
-            if dimensions.peek() == Some(&index) {
-                dimensions.next();
-            }
-            if !sheet.merged_ranges().has_virtual_styles() {
-                self.write_cells_with_dimension(
-                    index,
-                    sheet.row_cells(index),
-                    sheet.dimensions().row(index),
-                )?;
-            } else {
+        } else {
+            let mut cells = sheet.row_indices().peekable();
+            let mut dimensions = sheet
+                .dimensions()
+                .rows()
+                .iter()
+                .map(|row| row.index)
+                .peekable();
+            let mut merged = next_merged_row(sheet, 0);
+            while cells.peek().is_some() || dimensions.peek().is_some() || merged.is_some() {
+                let Some(index) = cells
+                    .peek()
+                    .copied()
+                    .into_iter()
+                    .chain(dimensions.peek().copied())
+                    .chain(merged)
+                    .min()
+                else {
+                    break;
+                };
+                if cells.peek() == Some(&index) {
+                    cells.next();
+                }
+                if dimensions.peek() == Some(&index) {
+                    dimensions.next();
+                }
                 self.write_cell_views_with_dimension(
                     index,
                     MergedRowCells::new(sheet, index),
                     sheet.dimensions().row(index),
                 )?;
+                merged = next_merged_row(sheet, index.get() + 1);
+                last = Some(index.get());
             }
-            merged = next_merged_row(sheet, index.get() + 1);
-            last = Some(index.get());
         }
         if sheet.display_row_extent() > 0
             && last.is_none_or(|last| last + 1 < sheet.display_row_extent())
