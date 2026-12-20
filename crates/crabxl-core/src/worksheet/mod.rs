@@ -358,6 +358,18 @@ impl Worksheet {
     }
     /// Set one cell; budget failures leave the previous value unchanged.
     pub fn set(&mut self, cell: Cell) -> Result<()> {
+        let target = key(cell.address);
+        if !self.merges.has_any() && self.cells.follows_tail(target) {
+            let bytes = self.charged.saturating_add(charge(&cell));
+            let (growth, work) = self.cells.tail_growth();
+            self.check(bytes.saturating_add(work.max(growth)), self.len() + 1)?;
+            let storage = self.cells.storage_bytes();
+            self.cells.insert_tail(target, cell);
+            self.charged = bytes.saturating_add(self.cells.storage_bytes() - storage);
+            self.append_cursor = self.append_cursor.max(target.0 + 1);
+            self.dirty = true;
+            return Ok(());
+        }
         let (bytes, _) = self.plan_set(&cell)?;
         let storage = self.cells.storage_bytes();
         self.append_cursor = self.append_cursor.max(cell.address.row.get() + 1);

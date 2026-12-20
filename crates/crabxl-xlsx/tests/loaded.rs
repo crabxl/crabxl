@@ -2451,6 +2451,54 @@ fn streamed_appends_keep_the_sheet_unloaded_and_save_like_model_appends() {
 }
 
 #[test]
+fn direct_materialization_keeps_sparse_cells_and_empty_rows() {
+    let mut input = parts(source(0, false));
+    let sheet = input.get_mut("xl/worksheets/sheet1.xml").unwrap();
+    let xml = String::from_utf8(std::mem::take(sheet)).unwrap();
+    let start = xml.find("<sheetData>").unwrap() + "<sheetData>".len();
+    let end = xml.find("</sheetData>").unwrap();
+    *sheet = format!(
+        "{}<row r=\"2\"><c r=\"C2\" t=\"inlineStr\"><is><t>sample</t></is></c><c r=\"F2\"><v>12</v></c></row><row r=\"9\"></row>{}",
+        &xml[..start],
+        &xml[end..],
+    )
+    .into_bytes();
+    let input = package(input);
+    let mut book =
+        LoadedWorkbook::with_options(Cursor::new(input.clone()), Default::default()).unwrap();
+    let id = book.sheet_id("First").unwrap();
+    let sheet = book.sheet(id).unwrap();
+    assert_eq!(sheet.row_extent(), 9);
+    assert_eq!(sheet.len(), 2);
+    assert_eq!(
+        sheet.get("C2".parse().unwrap()).unwrap().value,
+        CellValue::text("sample")
+    );
+    assert_eq!(
+        sheet.get("F2".parse().unwrap()).unwrap().value,
+        CellValue::Integer(12)
+    );
+
+    let mut limited = LoadedWorkbook::with_options(
+        Cursor::new(input),
+        LoadOptions {
+            resources: crabxl_core::ResourceLimits {
+                max_row_cells: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = limited.sheet_id("First").unwrap();
+    for _ in 0..2 {
+        let error = limited.sheet(id).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+        assert!(error.message().contains("Row cell count limit"));
+    }
+}
+
+#[test]
 fn one_memory_limit_bounds_loading_a_sheet() {
     let bytes = source(2_000, true);
     let small = LoadedWorkbook::with_options(

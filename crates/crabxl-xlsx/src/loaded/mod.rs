@@ -470,27 +470,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 if self.sheets[index].hyperlinks_requested {
                     rows.capture_hyperlinks();
                 }
-                let mut row = Row::new(RowIndex::new(0)?);
-                rows.set_aggregate_retained(retained.saturating_add(incoming.charged_bytes()))?;
-                while rows.read_row_into(&mut row)? {
-                    if let Some(dimension) = rows.row_dimension() {
-                        incoming.set_row_dimension(dimension.clone())?;
-                    }
-                    incoming.extend_row_extent(row.index.get() + 1)?;
-                    rows.set_aggregate_retained(
-                        retained
-                            .saturating_add(incoming.charged_bytes())
-                            .saturating_add(row.memory_bytes()),
-                    )?;
-                    for cell in row.cells.drain(..) {
-                        incoming.set(cell)?;
-                    }
-                    rows.set_aggregate_retained(
-                        retained
-                            .saturating_add(incoming.charged_bytes())
-                            .saturating_add(row.memory_bytes()),
-                    )?;
-                }
+                rows.read_into_worksheet(&mut incoming, retained)?;
                 Ok((rows.take_merge_ranges(), rows.take_hyperlinks()))
             })();
             let (merges, links) = match decode {

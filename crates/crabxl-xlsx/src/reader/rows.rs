@@ -5,7 +5,106 @@
 //! Rows operations.
 use super::*;
 
+pub(super) trait RowSink {
+    fn begin(&mut self, index: RowIndex);
+    fn clear(&mut self);
+    fn len(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn reserve(&mut self, capacity: usize) -> Result<()>;
+    fn push(&mut self, cell: Cell) -> Result<()>;
+    fn buffer(&mut self) -> Option<&mut Vec<Cell>>;
+}
+
+impl RowSink for Row {
+    fn begin(&mut self, index: RowIndex) {
+        self.index = index;
+    }
+    fn clear(&mut self) {
+        self.cells.clear();
+    }
+    fn len(&self) -> usize {
+        self.cells.len()
+    }
+    fn capacity(&self) -> usize {
+        self.cells.capacity()
+    }
+    fn reserve(&mut self, capacity: usize) -> Result<()> {
+        self.cells
+            .try_reserve_exact(capacity - self.cells.len())
+            .map_err(|e| {
+                Error::caused_by(ErrorKind::LimitExceeded, "Cannot allocate row buffer", e)
+            })
+    }
+    fn push(&mut self, cell: Cell) -> Result<()> {
+        self.cells.push(cell);
+        Ok(())
+    }
+    fn buffer(&mut self) -> Option<&mut Vec<Cell>> {
+        Some(&mut self.cells)
+    }
+}
+
+struct WorksheetRow<'a> {
+    sheet: &'a mut crabxl_core::Worksheet,
+    len: usize,
+    capacity: usize,
+}
+
+impl RowSink for WorksheetRow<'_> {
+    fn begin(&mut self, _: RowIndex) {}
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+    fn reserve(&mut self, capacity: usize) -> Result<()> {
+        self.capacity = capacity;
+        Ok(())
+    }
+    fn push(&mut self, cell: Cell) -> Result<()> {
+        self.sheet.set(cell)?;
+        self.len += 1;
+        Ok(())
+    }
+    fn buffer(&mut self) -> Option<&mut Vec<Cell>> {
+        None
+    }
+}
+
 impl<'a, R: Read + Seek> Rows<'a, R> {
+    pub(crate) fn read_into_worksheet(
+        &mut self,
+        sheet: &mut crabxl_core::Worksheet,
+        retained: usize,
+    ) -> Result<()> {
+        debug_assert!(self.options.rows.is_none() && self.options.columns.is_none());
+        let mut row = WorksheetRow {
+            sheet,
+            len: 0,
+            capacity: 0,
+        };
+        self.set_aggregate_retained(retained.saturating_add(row.sheet.charged_bytes()))?;
+        while self
+            .read_row_impl(&mut row)
+            .map_err(|error| error.with_part(self.xml.part()))?
+        {
+            if let Some(dimension) = self.row_dimension() {
+                row.sheet.set_row_dimension(dimension.clone())?;
+            }
+            if let Some(index) = self.last_row {
+                row.sheet.extend_row_extent(index.get() + 1)?;
+            }
+            self.set_aggregate_retained(retained.saturating_add(row.sheet.charged_bytes()))?;
+            row.clear();
+            self.row_payload_bytes = 0;
+        }
+        Ok(())
+    }
+
     /// Fill a caller-owned sparse row buffer, retaining its allocation for reuse.
     ///
     /// Returns false at EOF. On error, clears partial cells and terminates the

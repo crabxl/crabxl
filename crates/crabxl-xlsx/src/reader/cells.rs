@@ -3,10 +3,11 @@
 // Source provenance and changes: third_party/ports.json.
 
 //! Cells operations.
+use super::rows::RowSink;
 use super::*;
 
 impl<'a, R: Read + Seek> Rows<'a, R> {
-    pub(super) fn read_row_impl(&mut self, row: &mut Row) -> Result<bool> {
+    pub(super) fn read_row_impl(&mut self, row: &mut impl RowSink) -> Result<bool> {
         if !self.parallel_checked {
             self.parallel_checked = true;
             if self.part_size >= super::parallel::MIN_PART_BYTES && self.xml.at_spreadsheet_depth(2)
@@ -91,14 +92,14 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                         self.exhausted = true;
                         return Ok(false);
                     }
-                    row.index = index;
+                    row.begin(index);
                     self.next_row_index = index.get() + 1;
                     self.last_row = Some(index);
-                    self.read_cells(row)?;
+                    self.read_cells(index, row)?;
                     if self.options.includes_row(index) {
                         return Ok(true);
                     }
-                    row.cells.clear();
+                    row.clear();
                 }
                 Event::End(e)
                     if frame.scope == Scope::Spreadsheet
@@ -121,7 +122,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
 
     /// The next row from the worker threads, or None once the event reader
     /// takes over.
-    fn read_parallel_row(&mut self, row: &mut Row) -> Result<Option<bool>> {
+    fn read_parallel_row(&mut self, row: &mut impl RowSink) -> Result<Option<bool>> {
         loop {
             let Some(pipeline) = self.parallel.as_mut() else {
                 return Ok(None);
@@ -164,7 +165,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 self.exhausted = true;
                 return Ok(Some(false));
             }
-            row.index = index;
+            row.begin(index);
             self.next_row_index = index.get() + 1;
             self.last_row = Some(index);
             // Workers resolved shared strings from the table; keep checking
@@ -184,18 +185,19 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             let count = parsed.cells.len();
             let payload = self.row_payload_bytes.saturating_add(parsed.payload);
             // push_cell's capacity never exceeds this, so it could not fail.
-            let capacity = row.cells.capacity().max(count.saturating_mul(2)).max(16);
+            let capacity = row.capacity().max(count.saturating_mul(2)).max(16);
             if parsed.unresolved.is_empty()
-                && row.cells.is_empty()
+                && row.len() == 0
                 && count <= self.limits.max_row_cells
                 && size_of::<Row>()
                     .saturating_add(capacity.saturating_mul(size_of::<Cell>()))
                     .saturating_add(payload)
                     <= self.limits.max_row_bytes
+                && let Some(buffer) = row.buffer()
             {
                 self.decoded_cells += count as u64;
                 self.row_payload_bytes = payload;
-                row.cells = parsed.cells;
+                *buffer = parsed.cells;
             } else {
                 let mut unresolved = parsed.unresolved.into_iter().peekable();
                 for (position, mut cell) in parsed.cells.into_iter().enumerate() {
@@ -211,16 +213,16 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             if self.options.includes_row(index) {
                 return Ok(Some(true));
             }
-            row.cells.clear();
+            row.clear();
         }
     }
 
-    pub(super) fn read_cells(&mut self, row: &mut Row) -> Result<()> {
+    fn read_cells(&mut self, index: RowIndex, row: &mut impl RowSink) -> Result<()> {
         let mut buffer = itoa::Buffer::new();
-        let row_digits = buffer.format(row.index.get() + 1).as_bytes();
+        let row_digits = buffer.format(index.get() + 1).as_bytes();
         let mut next_column = 0;
         loop {
-            if let Some(cell) = self.buffered_scalar(row.index, next_column, row_digits)? {
+            if let Some(cell) = self.buffered_scalar(index, next_column, row_digits)? {
                 next_column = cell.address.column.get() + 1;
                 self.push_cell(row, cell)?;
                 continue;
@@ -232,9 +234,8 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                         && frame.depth == 4
                         && e.local_name().as_ref().as_bytes() == b"c" =>
                 {
-                    let header = CellHeader::read(&e, row.index, next_column)?;
-                    if header.address.row != row.index || header.address.column.get() < next_column
-                    {
+                    let header = CellHeader::read(&e, index, next_column)?;
+                    if header.address.row != index || header.address.column.get() < next_column {
                         return Err(self
                             .invalid("Cell coordinates do not follow their row order")
                             .with_cell(header.address));
@@ -450,8 +451,8 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             )
     }
 
-    pub(super) fn push_cell(&mut self, row: &mut Row, cell: Cell) -> Result<()> {
-        if row.cells.len() >= self.limits.max_row_cells {
+    fn push_cell(&mut self, row: &mut impl RowSink, cell: Cell) -> Result<()> {
+        if row.len() >= self.limits.max_row_cells {
             return Err(self
                 .limit("Row cell count limit exceeded")
                 .with_cell(cell.address));
@@ -459,30 +460,25 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         let payload = self
             .row_payload_bytes
             .saturating_add(cell.value.heap_bytes());
-        if row.cells.len() == row.cells.capacity() {
+        if row.len() == row.capacity() {
             let max_capacity = self
                 .limits
                 .max_row_bytes
                 .saturating_sub(size_of::<Row>())
                 .saturating_sub(payload)
                 / size_of::<Cell>();
-            let wanted = (row.cells.capacity().saturating_mul(2))
+            let wanted = (row.capacity().saturating_mul(2))
                 .max(16)
                 .min(self.limits.max_row_cells)
                 .min(max_capacity);
-            if wanted <= row.cells.len() {
+            if wanted <= row.len() {
                 return Err(self
                     .limit("Row byte limit exceeded")
                     .with_cell(cell.address));
             }
-            row.cells
-                .try_reserve_exact(wanted - row.cells.len())
-                .map_err(|e| {
-                    Error::caused_by(ErrorKind::LimitExceeded, "Cannot allocate row buffer", e)
-                        .with_part(self.xml.part())
-                })?;
+            row.reserve(wanted)?;
         }
-        if size_of::<Row>() + row.cells.capacity() * size_of::<Cell>() + payload
+        if size_of::<Row>() + row.capacity() * size_of::<Cell>() + payload
             > self.limits.max_row_bytes
         {
             return Err(self
@@ -490,8 +486,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 .with_cell(cell.address));
         }
         self.row_payload_bytes = payload;
-        row.cells.push(cell);
-        Ok(())
+        row.push(cell)
     }
 
     pub(super) fn read_cell<const BOOLEAN: bool>(

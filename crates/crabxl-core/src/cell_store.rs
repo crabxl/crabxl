@@ -33,6 +33,12 @@ impl CellStore {
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
+    pub(crate) fn follows_tail(&self, target: Key) -> bool {
+        self.last.is_none_or(|last| target > last)
+    }
+    pub(crate) fn tail_growth(&self) -> (usize, usize) {
+        growth(self.tail_len, self.tail_capacity)
+    }
     pub(crate) fn storage_bytes(&self) -> usize {
         self.slots
             .saturating_mul(size_of::<Cell>())
@@ -40,8 +46,8 @@ impl CellStore {
     }
     #[inline(always)]
     pub(crate) fn insertion_growth(&self, target: Key) -> (usize, usize) {
-        if self.last.is_none_or(|last| target > last) {
-            return growth(self.tail_len, self.tail_capacity);
+        if self.follows_tail(target) {
+            return self.tail_growth();
         }
         let Some((_, block)) = self.blocks.range(..=target).next_back() else {
             return self
@@ -205,23 +211,8 @@ impl CellStore {
     }
     fn insert_inner(&mut self, target: Key, cell: Cell) -> Option<Cell> {
         debug_assert_eq!(target, key(&cell));
-        if self.last.is_none_or(|last| target > last) {
-            if let Some(mut last) = self.blocks.last_entry()
-                && last.get().len() < BLOCK_CELLS
-            {
-                self.slots += reserve_growth(last.get_mut());
-                last.get_mut().push(cell);
-                self.tail_len = last.get().len();
-                self.tail_capacity = last.get().capacity();
-            } else {
-                self.blocks.insert(target, vec![cell]);
-                self.slots += 1;
-                self.tail_first = Some(target);
-                self.tail_len = 1;
-                self.tail_capacity = 1;
-            }
-            self.last = Some(target);
-            self.len += 1;
+        if self.follows_tail(target) {
+            self.insert_tail(target, cell);
             return None;
         }
         let Some(first) = self
@@ -278,6 +269,26 @@ impl CellStore {
         }
         self.len += 1;
         None
+    }
+    pub(crate) fn insert_tail(&mut self, target: Key, cell: Cell) {
+        debug_assert!(self.follows_tail(target));
+        if let Some(mut last) = self.blocks.last_entry()
+            && last.get().len() < BLOCK_CELLS
+        {
+            let block = last.get_mut();
+            self.slots += reserve_growth(block);
+            block.push(cell);
+            self.tail_len = block.len();
+            self.tail_capacity = block.capacity();
+        } else {
+            self.blocks.insert(target, vec![cell]);
+            self.slots += 1;
+            self.tail_first = Some(target);
+            self.tail_len = 1;
+            self.tail_capacity = 1;
+        }
+        self.last = Some(target);
+        self.len += 1;
     }
     pub(crate) fn remove(&mut self, target: &Key, work_available: usize) -> Option<Cell> {
         let first = self
