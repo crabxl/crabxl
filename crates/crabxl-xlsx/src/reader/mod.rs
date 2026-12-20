@@ -18,6 +18,7 @@ use quick_xml::events::{BytesStart, Event};
 use std::{
     io::{BufReader, Read, Seek},
     iter::FusedIterator,
+    sync::Arc,
 };
 use zip::read::ZipFile;
 
@@ -48,7 +49,7 @@ pub struct Rows<'a, R: Read + Seek> {
     row_payload_bytes: usize,
     shared_strings: Option<&'a mut crate::strings::SharedStrings>,
     #[allow(clippy::vec_box, reason = "Retain each box allocation for reuse")]
-    text_boxes: Option<Vec<Box<CellText>>>,
+    text_boxes: Option<Vec<Arc<CellText>>>,
     styles: Option<crate::style_reader::StyleRead<'a>>,
     epoch: crabxl_core::DateEpoch,
     shared_formulas: crate::formula_codec::SharedFormulas,
@@ -169,11 +170,12 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
 
     /// Return a text box to this reader, discarding the old payload.
     #[doc(hidden)]
-    pub fn recycle_text_box(&mut self, mut text: Box<CellText>) {
+    pub fn recycle_text_box(&mut self, mut text: Arc<CellText>) {
         if let Some(boxes) = &mut self.text_boxes
             && boxes.len() < 128
+            && let Some(value) = Arc::get_mut(&mut text)
         {
-            *text = CellText::new("");
+            *value = CellText::new("");
             boxes.push(text);
         }
     }

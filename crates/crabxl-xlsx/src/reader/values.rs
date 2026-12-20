@@ -127,7 +127,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
 
     pub(super) fn read_formula_text(&mut self) -> Result<Box<str>> {
         match self.read_value::<false>(ScalarKind::Text)? {
-            CellValue::Text(value) => Ok((*value).into_string()),
+            CellValue::Text(value) => Ok(std::sync::Arc::unwrap_or_clone(value).into_string()),
             CellValue::Empty => Ok("".into()),
             _ => Err(self.invalid("Invalid formula text")),
         }

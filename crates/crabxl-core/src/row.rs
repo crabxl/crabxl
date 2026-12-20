@@ -2,7 +2,7 @@ use crate::{
     CellAddress, CellError, CellText, ColumnIndex, ExactInteger, ExcelDateTime, Formula, RowIndex,
     StyleId,
 };
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, sync::Arc};
 
 /// Values supported by the current scalar reader.
 ///
@@ -24,7 +24,7 @@ pub enum CellValue {
     /// An exact decimal number kept as written; no floating-point conversion.
     Decimal(Box<crate::ExactDecimal>),
     /// Owned text with whitespace preserved.
-    Text(Box<CellText>),
+    Text(Arc<CellText>),
     /// A literal spreadsheet error token.
     Error(Box<CellError>),
     /// Rich display runs and optional separate pronunciation annotations.
@@ -110,7 +110,7 @@ impl CellValue {
             Self::Formula(value) => value.memory_bytes(),
             Self::BigInteger(value) => value.memory_bytes(),
             Self::Decimal(value) => value.memory_bytes(),
-            Self::Text(value) => value.memory_bytes(),
+            Self::Text(value) => value.memory_bytes() + 2 * size_of::<usize>(),
             Self::Error(value) => value.memory_bytes(),
             Self::RichText(value) => value.memory_bytes(),
             _ => 0,
@@ -118,11 +118,11 @@ impl CellValue {
     }
     /// Construct an owned text value.
     pub fn text(value: impl Into<Box<str>>) -> Self {
-        Self::Text(Box::new(CellText::new(value)))
+        Self::Text(Arc::new(CellText::new(value)))
     }
     /// Retain immutable shared text without copying its UTF-8 payload.
-    pub fn shared_text(value: std::sync::Arc<str>) -> Self {
-        Self::Text(Box::new(CellText::from_shared(value)))
+    pub fn shared_text(value: Arc<str>) -> Self {
+        Self::Text(Arc::new(CellText::from_shared(value)))
     }
     /// Construct an owned spreadsheet error value.
     pub fn error(code: impl Into<Box<str>>) -> Self {

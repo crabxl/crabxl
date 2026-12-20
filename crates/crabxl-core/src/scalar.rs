@@ -192,7 +192,7 @@ impl CellText {
             },
         }
     }
-    /// Conservative heap charge including the boxed CellValue wrapper. Shared
+    /// Conservative heap charge including the CellText allocation. Shared
     /// payloads and reference-count headers are charged per alias, not deduplicated.
     pub fn memory_bytes(&self) -> usize {
         match &self.value {
@@ -218,6 +218,11 @@ impl PartialEq for CellText {
     }
 }
 impl Eq for CellText {}
+impl std::hash::Hash for CellText {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
 
 /// An exact signed decimal integer exceeding the reader's i64 fast path.
 ///

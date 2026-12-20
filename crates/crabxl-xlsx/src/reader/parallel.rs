@@ -566,9 +566,11 @@ mod tests {
 
     #[test]
     fn in_memory_worker_values_keep_shared_string_indices() {
+        let mut shared = crabxl_core::CellText::from_shared(Arc::from("same"));
+        shared.set_shared_string_index(1);
         for table in [
             StringTable::Plain(Arc::new(vec![None, Some("same".into())])),
-            StringTable::Shared(Arc::new(vec![None, Some(Arc::from("same"))])),
+            StringTable::Shared(Arc::new(vec![None, Some(Arc::new(shared))])),
             StringTable::Entries(Arc::new(vec![
                 crate::strings::Entry::Unsupported,
                 crate::strings::Entry::Text("same".into()),

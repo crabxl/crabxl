@@ -4,7 +4,7 @@ use crate::{Error, ErrorKind, Result};
 use crabxl_core::{
     CellError, CellText, CellValue, DateKind, ExactDecimal, ExactInteger, ExcelDateTime,
 };
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// The value a cell holds. For a formula cell, this is the cached result.
 ///
@@ -196,8 +196,7 @@ impl fmt::Display for Number {
 /// Cell text. Cloning shares the text of large shared-string tables where
 /// the reader allows it.
 #[derive(Clone, PartialEq, Eq)]
-// Boxed as the engine boxes it, so reading moves the box instead of freeing it.
-pub struct Text(Box<CellText>);
+pub struct Text(Arc<CellText>);
 
 impl fmt::Debug for Text {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -206,7 +205,7 @@ impl fmt::Debug for Text {
 }
 
 impl Text {
-    pub(crate) fn into_box(self) -> Box<CellText> {
+    pub(crate) fn into_arc(self) -> Arc<CellText> {
         self.0
     }
 
@@ -229,12 +228,12 @@ impl fmt::Display for Text {
 }
 impl From<&str> for Text {
     fn from(text: &str) -> Self {
-        Self(Box::new(CellText::from_str_inline(text)))
+        Self(Arc::new(CellText::from_str_inline(text)))
     }
 }
 impl From<String> for Text {
     fn from(text: String) -> Self {
-        Self(Box::new(if text.len() <= 22 {
+        Self(Arc::new(if text.len() <= 22 {
             CellText::from_str_inline(&text)
         } else {
             CellText::new(text)
@@ -557,13 +556,9 @@ value_from! {
     },
     f32 => |v| Value::Number(Number(NumberRepr::Float(f64::from(v)))),
     f64 => |v| Value::Number(Number(NumberRepr::Float(v))),
-    &str => |v| Value::Text(Text(Box::new(CellText::from_str_inline(v)))),
-    String => |v| Value::Text(Text(Box::new(if v.len() <= 22 {
-        CellText::from_str_inline(&v)
-    } else {
-        CellText::new(v)
-    }))),
-    &String => |v| Value::Text(Text(Box::new(CellText::from_str_inline(v.as_str())))),
+    &str => |v| Value::Text(Text::from(v)),
+    String => |v| Value::Text(Text::from(v)),
+    &String => |v| Value::Text(Text::from(v.as_str())),
     Text => |v| Value::Text(v),
     Number => |v| Value::Number(v),
     Temporal => |v| Value::Temporal(v),

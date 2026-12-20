@@ -1454,7 +1454,7 @@ fn shared_text_modes_preserve_ids_entities_whitespace_and_owned_lifetimes() {
 fn reusable_text_boxes_replace_the_payload_without_copying_other_rows() {
     use crabxl_xlsx::{SharedStringOptions, SharedStringStorage};
     let bytes = with_strings(
-        r#"<row><c t="s"><v>0</v></c></row><row><c t="s"><v>1</v></c></row>"#,
+        r#"<row><c t="s"><v>0</v></c></row><row><c t="s"><v>1</v></c></row><row><c t="s"><v>0</v></c></row>"#,
         "<si><t>first</t></si><si><t>second</t></si>",
     );
     let options = SharedStringOptions {
@@ -1470,24 +1470,34 @@ fn reusable_text_boxes_replace_the_payload_without_copying_other_rows() {
         .rows_with_reusable_text("A & B", ReadOptions::default())
         .unwrap();
     assert!(rows.reuses_text_boxes());
-    let mut first = rows.next_row().unwrap().unwrap();
+    let first = rows.next_row().unwrap().unwrap();
     let saved = first.cells[0].value.clone();
-    let CellValue::Text(text) = first.cells.pop().unwrap().value else {
+    let CellValue::Text(text) = first.cells.into_iter().next().unwrap().value else {
         panic!("expected shared text");
     };
     assert_eq!(text.shared_string_index(), Some(0));
+    let saved_address = std::ptr::from_ref(text.as_ref());
+    rows.recycle_text_box(text);
+    let mut second = rows.next_row().unwrap().unwrap();
+    let CellValue::Text(text) = second.cells.pop().unwrap().value else {
+        panic!("expected shared text");
+    };
+    assert_ne!(std::ptr::from_ref(text.as_ref()), saved_address);
+    assert_eq!(text.as_str(), "second");
+    assert_eq!(text.shared_string_index(), Some(1));
     let address = std::ptr::from_ref(text.as_ref());
     rows.recycle_text_box(text);
-    let second = rows.next_row().unwrap().unwrap();
-    let CellValue::Text(text) = &second.cells[0].value else {
+    let third = rows.next_row().unwrap().unwrap();
+    let CellValue::Text(text) = &third.cells[0].value else {
         panic!("expected shared text");
     };
     assert_eq!(std::ptr::from_ref(text.as_ref()), address);
-    assert_eq!(text.shared_string_index(), Some(1));
+    assert_eq!(text.shared_string_index(), Some(0));
     drop(rows);
     assert_eq!(
         book.shared_string_stats().unwrap().managed_bytes,
-        owned_bytes + 2 * 2 * size_of::<usize>(),
+        owned_bytes - 16 * size_of::<usize>()
+            + 2 * (size_of::<crabxl_core::CellText>() + 4 * size_of::<usize>()),
     );
     drop(book);
     let CellValue::Text(saved) = saved else {
@@ -1495,7 +1505,7 @@ fn reusable_text_boxes_replace_the_payload_without_copying_other_rows() {
     };
     assert_eq!(saved.as_str(), "first");
     assert_eq!(saved.shared_string_index(), Some(0));
-    assert_eq!(text.as_str(), "second");
+    assert_eq!(text.as_str(), "first");
 
     let mut limited = WorkbookReader::with_limits(
         Cursor::new(bytes),

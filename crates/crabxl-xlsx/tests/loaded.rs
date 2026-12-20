@@ -133,6 +133,39 @@ fn source(count: u32, sst: bool) -> Vec<u8> {
 }
 
 #[test]
+fn loaded_sheets_share_indexed_text_allocations() {
+    let mut book =
+        LoadedWorkbook::with_options(Cursor::new(source(2, true)), Default::default()).unwrap();
+    let first = book.sheet_id("First").unwrap();
+    let second = book.sheet_id("Second").unwrap();
+    let address = "A1".parse().unwrap();
+    let first = book
+        .sheet(first)
+        .unwrap()
+        .get(address)
+        .unwrap()
+        .value
+        .clone();
+    let second = book
+        .sheet(second)
+        .unwrap()
+        .get(address)
+        .unwrap()
+        .value
+        .clone();
+    drop(book);
+    let (CellValue::Text(mut first), CellValue::Text(second)) = (first, second) else {
+        panic!("expected text from the shared-string table");
+    };
+    assert!(std::ptr::eq(first.as_ref(), second.as_ref()));
+    assert_eq!(first.shared_string_index(), Some(0));
+    std::sync::Arc::make_mut(&mut first).set_shared_string_index(1);
+    assert_eq!(second.shared_string_index(), Some(0));
+    assert_eq!(first, second);
+    assert!(first.as_str().starts_with("00000000"));
+}
+
+#[test]
 fn lazy_models_share_source_styles_and_stable_ids_and_keep_source_repeatable() {
     // Sparse dimension records and named styles survive owned and preserving saves.
     {

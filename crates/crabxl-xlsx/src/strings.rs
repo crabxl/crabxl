@@ -85,7 +85,7 @@ pub struct SharedStringStats {
 #[derive(Clone)]
 pub(crate) enum Entry {
     Text(Box<str>),
-    SharedText(Arc<str>),
+    SharedText(Arc<CellText>),
     Rich(Box<crabxl_core::RichText>),
     Unsupported,
 }
@@ -93,7 +93,7 @@ impl Entry {
     fn payload_bytes(&self) -> usize {
         match self {
             Self::Text(s) => s.len(),
-            Self::SharedText(s) => s.len().saturating_add(2 * size_of::<usize>()),
+            Self::SharedText(s) => s.memory_bytes().saturating_add(2 * size_of::<usize>()),
             Self::Rich(v) => v.memory_bytes(),
             Self::Unsupported => 0,
         }
@@ -101,7 +101,7 @@ impl Entry {
     fn view(&self) -> EntryView<'_> {
         match self {
             Self::Text(v) => EntryView::Text(v),
-            Self::SharedText(v) => EntryView::Text(v),
+            Self::SharedText(v) => EntryView::Text(v.as_str()),
             Self::Rich(v) => EntryView::Rich(v),
             Self::Unsupported => EntryView::Unsupported,
         }
@@ -109,7 +109,7 @@ impl Entry {
     fn value(&self, preserve: bool) -> Result<CellValue> {
         match self {
             Self::Text(s) => Ok(CellValue::text(s.as_ref())),
-            Self::SharedText(s) => Ok(CellValue::shared_text(Arc::clone(s))),
+            Self::SharedText(s) => Ok(CellValue::Text(Arc::clone(s))),
             // Runs were decoded when the entry was parsed.
             Self::Rich(v) if preserve => Ok(CellValue::RichText(v.clone())),
             Self::Rich(v) => Ok(CellValue::text(v.plain_text()?)),
@@ -118,9 +118,14 @@ impl Entry {
     }
     fn plain(value: Box<str>, shared: bool) -> Self {
         if shared {
-            Self::SharedText(Arc::from(value))
+            Self::SharedText(Arc::new(CellText::from_shared(Arc::from(value))))
         } else {
             Self::Text(value)
+        }
+    }
+    fn set_index(&mut self, id: u64) {
+        if let Self::SharedText(value) = self {
+            Arc::make_mut(value).set_shared_string_index(id);
         }
     }
 }
@@ -250,7 +255,7 @@ pub(crate) struct SharedStrings {
     memory: Arc<Vec<Entry>>,
     // Arc so that parallel row readers can share the finished table.
     plain_memory: Arc<Vec<Option<Box<str>>>>,
-    shared_memory: Arc<Vec<Option<Arc<str>>>>,
+    shared_memory: Arc<Vec<Option<Arc<CellText>>>>,
     share_values: bool,
     disk: Option<Disk>,
     cache: Vec<Option<CacheEntry>>,
@@ -340,7 +345,7 @@ impl SharedStrings {
                 } else if share_values {
                     // Build canonical shared ownership once, without an
                     // intermediate owned text allocation and second copy.
-                    Entry::SharedText(Arc::from(text))
+                    Entry::SharedText(Arc::new(CellText::from_shared(Arc::from(text))))
                 } else {
                     let mut owned = String::new();
                     owned.try_reserve_exact(text.len()).map_err(|cause| {
@@ -407,10 +412,11 @@ impl SharedStrings {
     }
     fn push(
         &mut self,
-        entry: Entry,
+        mut entry: Entry,
         options: &SharedStringOptions,
         allowance: usize,
     ) -> Result<()> {
+        entry.set_index(self.stats.entries);
         if self.disk.is_none() {
             let rich = self.stats.rich_text_preserved;
             let (len, capacity, slot) = if rich {
@@ -423,7 +429,7 @@ impl SharedStrings {
                 (
                     self.shared_memory.len(),
                     self.shared_memory.capacity(),
-                    size_of::<Option<Arc<str>>>(),
+                    size_of::<Option<Arc<CellText>>>(),
                 )
             } else {
                 (
@@ -458,6 +464,7 @@ impl SharedStrings {
                     for old in self.shared_memory.iter() {
                         disk.push(
                             old.as_deref()
+                                .map(CellText::as_str)
                                 .map_or(EntryView::Unsupported, EntryView::Text),
                             options.max_temp_bytes,
                         )?;
@@ -537,7 +544,7 @@ impl SharedStrings {
         &mut self,
         id: u64,
         preserve: bool,
-        reusable_text: Option<Box<CellText>>,
+        reusable_text: Option<&mut Vec<Arc<CellText>>>,
     ) -> Result<CellValue> {
         self.get_value(id, preserve, reusable_text)
             .map(|value| with_index(value, id))
@@ -547,19 +554,22 @@ impl SharedStrings {
         &mut self,
         id: u64,
         preserve: bool,
-        reusable_text: Option<Box<CellText>>,
+        reusable_text: Option<&mut Vec<Arc<CellText>>>,
     ) -> Result<CellValue> {
         if id >= self.stats.entries {
             return Err(invalid("Shared-string ID is outside the actual table"));
         }
         if self.disk.is_none() {
-            let shared = |payload: &Arc<str>| {
-                let payload = Arc::clone(payload);
-                if let Some(mut text) = reusable_text {
-                    *text = CellText::from_shared(payload);
-                    CellValue::Text(text)
+            let shared = |payload: &Arc<CellText>| {
+                if let Some(boxes) = reusable_text {
+                    if let Some(mut text) = boxes.pop() {
+                        *Arc::make_mut(&mut text) = payload.as_ref().clone();
+                        CellValue::Text(text)
+                    } else {
+                        CellValue::Text(Arc::new(payload.as_ref().clone()))
+                    }
                 } else {
-                    CellValue::shared_text(payload)
+                    CellValue::Text(Arc::clone(payload))
                 }
             };
             return if self.stats.rich_text_preserved {
@@ -618,7 +628,7 @@ impl SharedStrings {
             .get_mut()
             .seek(SeekFrom::Start(offset))
             .map_err(|e| io_error("Cannot seek shared-string payload", e))?;
-        let entry = if rich {
+        let mut entry = if rich {
             let input = std::io::BufReader::with_capacity(
                 self.limits.input_buffer_bytes,
                 disk.data.get_mut().take(length),
@@ -666,6 +676,7 @@ impl SharedStrings {
             })?;
             Entry::plain(text.into_boxed_str(), self.share_values)
         };
+        entry.set_index(id);
         let value = entry.value(preserve)?;
         let payload_bytes = entry.payload_bytes();
         if let Some(i) = slot {
@@ -735,6 +746,7 @@ impl SharedStrings {
                 disk.push(
                     entry
                         .as_deref()
+                        .map(CellText::as_str)
                         .map_or(EntryView::Unsupported, EntryView::Text),
                     options.max_temp_bytes,
                 )?;
@@ -850,7 +862,7 @@ impl SharedStrings {
 #[derive(Clone)]
 pub(crate) enum StringTable {
     Plain(Arc<Vec<Option<Box<str>>>>),
-    Shared(Arc<Vec<Option<Arc<str>>>>),
+    Shared(Arc<Vec<Option<Arc<CellText>>>>),
     Entries(Arc<Vec<Entry>>),
 }
 impl StringTable {
@@ -861,15 +873,17 @@ impl StringTable {
         let value = match self {
             Self::Entries(table) => table.get(position)?.value(preserve).ok(),
             Self::Plain(table) => table.get(position)?.as_deref().map(CellValue::text),
-            Self::Shared(table) => table.get(position)?.clone().map(CellValue::shared_text),
+            Self::Shared(table) => table.get(position)?.clone().map(CellValue::Text),
         }?;
         Some(with_index(value, id))
     }
 }
 
 fn with_index(mut value: CellValue, id: u64) -> CellValue {
-    if let CellValue::Text(text) = &mut value {
-        text.set_shared_string_index(id);
+    if let CellValue::Text(text) = &mut value
+        && text.shared_string_index() != Some(id)
+    {
+        Arc::make_mut(text).set_shared_string_index(id);
     }
     value
 }

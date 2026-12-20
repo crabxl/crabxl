@@ -373,7 +373,7 @@ fn decoded_models_transfer_without_clones_and_replace_stable_handles_atomically(
     .unwrap();
     let placeholder = book.create_sheet("Loaded").unwrap();
     let mut incoming = crabxl_core::Worksheet::new("Loaded", EditLimits::default()).unwrap();
-    let value = Box::new(crabxl_core::CellText::new("loaded text"));
+    let value = std::sync::Arc::new(crabxl_core::CellText::new("loaded text"));
     let pointer = value.as_str().as_ptr();
     incoming
         .set(Cell {

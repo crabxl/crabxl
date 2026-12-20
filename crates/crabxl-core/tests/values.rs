@@ -81,7 +81,9 @@ fn formulas_distinguish_missing_cache_and_typed_zero_and_count_payloads() {
         unreachable!()
     };
     assert_eq!(
-        value.into_string().as_ref(),
+        std::sync::Arc::unwrap_or_clone(value)
+            .into_string()
+            .as_ref(),
         " shared UTF-8 \u{6587}\u{672c} "
     );
 }

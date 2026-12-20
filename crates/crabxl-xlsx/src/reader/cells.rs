@@ -442,11 +442,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                     "Cell refers to a missing shared-string table",
                 )
             })?
-            .get(
-                id,
-                self.options.rich_text,
-                self.text_boxes.as_mut().and_then(Vec::pop),
-            )
+            .get(id, self.options.rich_text, self.text_boxes.as_mut())
     }
 
     fn push_cell(&mut self, row: &mut impl RowSink, cell: Cell) -> Result<()> {

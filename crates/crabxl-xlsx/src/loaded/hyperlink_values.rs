@@ -84,7 +84,6 @@ pub(super) fn bind_declaration(
         )
         .with_cell(area.start));
     }
-    let text: Arc<str> = Arc::from((*text).into_string());
     for row in area.start.row.get()..=area.end.row.get() {
         for column in area.start.column.get()..=area.end.column.get() {
             let address = CellAddress::new(row, column)?;
@@ -94,7 +93,7 @@ pub(super) fn bind_declaration(
             incoming.set(Cell {
                 address,
                 style: incoming.style_at(address),
-                value: CellValue::shared_text(Arc::clone(&text)),
+                value: CellValue::Text(Arc::clone(&text)),
             })?;
             changed = true;
         }

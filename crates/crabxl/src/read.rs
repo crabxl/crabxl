@@ -190,7 +190,7 @@ impl Rows<'_> {
         if self.rows.reuses_text_boxes() {
             for value in row.values.drain(..) {
                 if let Value::Text(text) = value {
-                    self.rows.recycle_text_box(text.into_box());
+                    self.rows.recycle_text_box(text.into_arc());
                 }
             }
         } else {
