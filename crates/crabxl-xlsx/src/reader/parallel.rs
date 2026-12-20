@@ -114,6 +114,8 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
         let mut payload = 0usize;
         let mut first_text = None;
         if !empty {
+            let mut buffer = itoa::Buffer::new();
+            let row_digits = buffer.format(index.get() + 1).as_bytes();
             let mut next_column = 0;
             loop {
                 bytes = bytes.trim_ascii_start();
@@ -128,7 +130,7 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     true,
                 )?;
                 bytes = &bytes[consumed..];
-                let header = CellHeader::buffered(header, index, next_column)?;
+                let header = CellHeader::buffered(header, index, next_column, row_digits)?;
                 let address = header.address;
                 if address.row != index || address.column.get() < next_column {
                     return None;

@@ -208,9 +208,11 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
     }
 
     pub(super) fn read_cells(&mut self, row: &mut Row) -> Result<()> {
+        let mut buffer = itoa::Buffer::new();
+        let row_digits = buffer.format(row.index.get() + 1).as_bytes();
         let mut next_column = 0;
         loop {
-            if let Some(cell) = self.buffered_scalar(row.index, next_column)? {
+            if let Some(cell) = self.buffered_scalar(row.index, next_column, row_digits)? {
                 next_column = cell.address.column.get() + 1;
                 self.push_cell(row, cell)?;
                 continue;
@@ -339,14 +341,19 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         }
     }
 
-    pub(super) fn buffered_scalar(&mut self, row: RowIndex, column: u32) -> Result<Option<Cell>> {
+    fn buffered_scalar(
+        &mut self,
+        row: RowIndex,
+        column: u32,
+        row_digits: &[u8],
+    ) -> Result<Option<Cell>> {
         let styles = self.styles;
         let options = &self.options;
         let decoded = &mut self.decoded_cells;
         let parsed = self
             .xml
             .buffered_scalar(|content, value| {
-                let Some(header) = CellHeader::buffered(content, row, column) else {
+                let Some(header) = CellHeader::buffered(content, row, column, row_digits) else {
                     return Ok(None);
                 };
                 if !matches!(

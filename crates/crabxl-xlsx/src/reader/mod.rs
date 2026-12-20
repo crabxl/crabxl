@@ -254,7 +254,7 @@ impl CellHeader {
     /// Read a plain `c r="A1" s="1" t="s"` tag, without its brackets, as the
     /// event path would. Anything else (other attributes or types, duplicates,
     /// entities, invalid values) returns None and retains the event path.
-    fn buffered(tag: &[u8], row: RowIndex, column: u32) -> Option<Self> {
+    fn buffered(tag: &[u8], row: RowIndex, column: u32, row_digits: &[u8]) -> Option<Self> {
         let mut rest = tag.strip_prefix(b"c")?;
         let (mut address, mut kind, mut style) = (None, None, None);
         loop {
@@ -285,7 +285,16 @@ impl CellHeader {
             }
             match name {
                 b'r' if address.is_none() => {
-                    address = Some(std::str::from_utf8(value).ok()?.parse().ok()?)
+                    address = Some(
+                        if column < 26
+                            && value.first() == Some(&(b'A' + column as u8))
+                            && &value[1..] == row_digits
+                        {
+                            CellAddress::new(row.get(), column).ok()?
+                        } else {
+                            std::str::from_utf8(value).ok()?.parse().ok()?
+                        },
+                    )
                 }
                 b's' if style.is_none() => {
                     style = Some(crabxl_core::StyleId::new(
@@ -419,7 +428,7 @@ mod tests {
     use super::*;
 
     fn header(tag: &str) -> Option<(String, u32, &'static str)> {
-        let header = CellHeader::buffered(tag.as_bytes(), RowIndex::new(1).ok()?, 2)?;
+        let header = CellHeader::buffered(tag.as_bytes(), RowIndex::new(1).ok()?, 2, b"2")?;
         let kind = match header.kind {
             ScalarKind::Numeric => "n",
             ScalarKind::Boolean => "b",
@@ -433,6 +442,9 @@ mod tests {
     fn buffered_headers_match_plain_cells_only() {
         let some = |address: &str, style, kind| Some((address.to_owned(), style, kind));
         assert_eq!(header(r#"c r="B2""#), some("B2", 0, "n"));
+        assert_eq!(header(r#"c r="C2""#), some("C2", 0, "n"));
+        assert_eq!(header(r#"c r="$c$2""#), some("C2", 0, "n"));
+        assert_eq!(header(r#"c r="C20""#), some("C20", 0, "n"));
         assert_eq!(header(r#"c r="AO2" s="3" t="s""#), some("AO2", 3, "s"));
         assert_eq!(header("c t='b'  r='D2'"), some("D2", 0, "b"));
         assert_eq!(header("c r=\"B2\"\tt=\"s\""), some("B2", 0, "s"));
@@ -449,6 +461,7 @@ mod tests {
             "c r=\"B\t2\"",
             r#"c r="B2" s="x""#,
             r#"c r="2B""#,
+            r#"c r="C02""#,
             r#"c r="B2"#,
             r#"cell r="B2""#,
         ] {
