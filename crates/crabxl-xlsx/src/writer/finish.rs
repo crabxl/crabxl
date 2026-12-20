@@ -281,17 +281,13 @@ impl WorkbookWriter {
                         threads,
                         self.options.temp_directory.as_deref(),
                     )?;
-                    if let Some(bytes) = sheet.file.as_memory_slice() {
-                        packed.write_all(bytes)?;
-                    } else {
-                        io::copy(
-                            &mut BufReader::with_capacity(
-                                self.options.buffer_bytes.max(256 * 1024),
-                                &mut sheet.file,
-                            ),
-                            &mut packed,
-                        )?;
-                    }
+                    io::copy(
+                        &mut BufReader::with_capacity(
+                            self.options.buffer_bytes.max(256 * 1024),
+                            &mut sheet.file,
+                        ),
+                        &mut packed,
+                    )?;
                     packed.finish_into(&mut zip, &part)
                 })();
                 packed.map_err(|error| {
@@ -299,19 +295,14 @@ impl WorkbookWriter {
                 })?;
                 false
             } else {
-                let copy_result = if let Some(bytes) = sheet.file.as_memory_slice() {
-                    zip.write_all(bytes)
-                } else {
-                    io::copy(
-                        &mut BufReader::with_capacity(
-                            self.options.buffer_bytes.max(256 * 1024),
-                            &mut sheet.file,
-                        ),
-                        &mut zip,
-                    )
-                    .map(|_| ())
-                };
-                copy_result.map_err(|error| {
+                io::copy(
+                    &mut BufReader::with_capacity(
+                        self.options.buffer_bytes.max(256 * 1024),
+                        &mut sheet.file,
+                    ),
+                    &mut zip,
+                )
+                .map_err(|error| {
                     io_error("Cannot package worksheet temporary file", error).with_part(&part)
                 })?;
                 false
