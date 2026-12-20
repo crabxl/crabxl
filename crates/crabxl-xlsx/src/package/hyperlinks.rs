@@ -332,3 +332,113 @@ impl<R: Read + Seek> WorkbookReader<R> {
         Ok(links)
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use crabxl_core::{CellAddress, CellValue, EditLimits, Worksheet};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    use crate::{LoadOptions, LoadedWorkbook, SaveOptions, WorkbookReader, WorkbookWriter};
+
+    fn workbook_with_sheet_xml(sheet_xml: &[u8], method: CompressionMethod) -> Vec<u8> {
+        let mut sheet = Worksheet::new("Links", EditLimits::default()).unwrap();
+        sheet.append(vec![CellValue::Integer(1)]).unwrap();
+        let mut writer = WorkbookWriter::new(Default::default()).unwrap();
+        writer.write_worksheet(&sheet).unwrap();
+        let base = writer.finish(Cursor::new(Vec::new())).unwrap().into_inner();
+        let mut reader = zip::ZipArchive::new(Cursor::new(base)).unwrap();
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(method);
+        for index in 0..reader.len() {
+            let mut entry = reader.by_index(index).unwrap();
+            let name = entry.name().unwrap().into_owned();
+            out.start_file(&name, opts).unwrap();
+            if name == "xl/worksheets/sheet1.xml" {
+                out.write_all(sheet_xml).unwrap();
+            } else {
+                std::io::copy(&mut entry, &mut out).unwrap();
+            }
+        }
+        out.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn prescan_detects_internal_hyperlinks_straddling_64kib_chunk_boundary() {
+        let prefix = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+            r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>go</t></is></c><c r="B1"><v>1</v></c></row></sheetData>"#,
+        );
+        let tag = r#"<hyperlinks><hyperlink ref="A1" location="Links!B2"/></hyperlinks>"#;
+        let suffix = "</worksheet>";
+
+        // Straddle both 64 KiB (65536) and the first-read buffer boundary (64 KiB + 9 = 65545)
+        // at every byte split within `hyperlinks`.
+        for boundary in [64 * 1024usize, 64 * 1024 + 9] {
+            for split in 1..b"hyperlinks".len() {
+                // `<` is 1 byte before `hyperlinks`, so `hyperlinks` starts at `boundary - split`.
+                let pad_end = boundary - split - 1;
+                let comment_overhead = "<!---->".len();
+                let spaces = pad_end - prefix.len() - comment_overhead;
+                let mut xml = String::with_capacity(pad_end + tag.len() + suffix.len());
+                xml.push_str(prefix);
+                xml.push_str("<!--");
+                xml.extend(std::iter::repeat_n(' ', spaces));
+                xml.push_str("-->");
+                assert_eq!(xml.len() + 1, boundary - split);
+                xml.push_str(tag);
+                xml.push_str(suffix);
+
+                for method in [CompressionMethod::Stored, CompressionMethod::Deflated] {
+                    let bytes = workbook_with_sheet_xml(xml.as_bytes(), method);
+                    let mut reader = WorkbookReader::new(Cursor::new(bytes.clone())).unwrap();
+                    assert!(
+                        reader.sheet_has_hyperlinks("Links", usize::MAX).unwrap(),
+                        "missed <hyperlinks> straddling {boundary} at split {split} ({method:?})"
+                    );
+
+                    // Verify end-to-end save with bind_hyperlink_values on an unloaded sheet.
+                    if split == 5 && method == CompressionMethod::Stored {
+                        let opts = LoadOptions {
+                            bind_hyperlink_values: true,
+                            ..Default::default()
+                        };
+                        let mut loaded =
+                            LoadedWorkbook::with_options(Cursor::new(bytes), opts).unwrap();
+                        let id = loaded.sheet_id("Links").unwrap();
+                        let b1: CellAddress = "B1".parse().unwrap();
+                        loaded.set_value(id, b1, CellValue::Integer(42)).unwrap();
+                        let (saved, _) = loaded
+                            .save(Cursor::new(Vec::new()), SaveOptions::default())
+                            .unwrap();
+                        let mut reopened =
+                            WorkbookReader::new(Cursor::new(saved.into_inner())).unwrap();
+                        let a1: CellAddress = "A1".parse().unwrap();
+                        assert_eq!(
+                            reopened
+                                .hyperlinks("Links")
+                                .unwrap()
+                                .get(a1)
+                                .and_then(|link| link.location.as_deref()),
+                            Some("Links!B2")
+                        );
+                    }
+                }
+            }
+        }
+
+        // Control: >64 KiB worksheet without <hyperlinks> returns false.
+        let mut no_links = String::from(prefix);
+        no_links.push_str("<!--");
+        no_links.extend(std::iter::repeat_n(' ', 70 * 1024));
+        no_links.push_str("-->");
+        no_links.push_str(suffix);
+        let bytes = workbook_with_sheet_xml(no_links.as_bytes(), CompressionMethod::Stored);
+        let mut reader = WorkbookReader::new(Cursor::new(bytes)).unwrap();
+        assert!(!reader.sheet_has_hyperlinks("Links", usize::MAX).unwrap());
+    }
+}
