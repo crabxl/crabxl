@@ -371,8 +371,8 @@ impl DeflateBacking {
     }
     fn retained_bytes(&self) -> usize {
         match self {
-            Self::Memory { bytes, .. } => bytes.capacity(),
-            Self::File(_) => 64 * 1024,
+            Self::Memory { bytes, limit, .. } => bytes.capacity().max(*limit),
+            Self::File(output) => output.capacity(),
             Self::Transitioning => 0,
         }
     }

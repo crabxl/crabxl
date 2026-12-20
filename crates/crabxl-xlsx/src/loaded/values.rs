@@ -577,7 +577,6 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .saturating_sub(spool.cell_count())
             .min(workbook_max_cells.saturating_sub(total_cells));
         let date_styles = *spool.date_styles();
-        let before_bytes = spool.retained_bytes();
         let row = spool.append_row_with(styles, encoding, limits, max_new_cells, |cells| {
             for value in values {
                 match value {
@@ -597,10 +596,6 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             }
             Ok(())
         })?;
-        let after_bytes = spool.retained_bytes();
-        if after_bytes > before_bytes {
-            self.rebalance()?;
-        }
         self.editor.created_values_dirty(id);
         Ok(Some(row))
     }
@@ -673,17 +668,12 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 .min(workbook_max_cells.saturating_sub(total_cells));
             let date_styles = *spool.date_styles();
             let row_number = spool.next_row();
-            let before_bytes = spool.retained_bytes();
             let mut missing = None;
             let result = spool.append_row_with(styles, encoding, limits, max_new_cells, |cells| {
                 f(cells, row_number, &date_styles, &mut missing)
             });
-            let after_bytes = spool.retained_bytes();
             match result {
                 Ok(row) => {
-                    if after_bytes > before_bytes {
-                        self.rebalance()?;
-                    }
                     self.editor.created_values_dirty(id);
                     return Ok(Some(row));
                 }
