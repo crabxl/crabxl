@@ -131,6 +131,44 @@ fn materialization_carries_worker_capacity_into_a_tight_text_row() {
 }
 
 #[test]
+fn materialization_does_not_charge_old_worker_slots_to_the_next_row() {
+    if crabxl_xlsx::max_threads() <= 1 {
+        return;
+    }
+    let cell_bytes = size_of::<crabxl_core::Cell>();
+    let text = "x".repeat(16 * cell_bytes);
+    let expected = CellValue::text(text.as_str());
+    let xml = sheet(|row| {
+        let (attrs, value) = if row == 2 {
+            (" t=\"inlineStr\"", format!("<is><t>{text}</t></is>"))
+        } else {
+            ("", "<v>1</v>".to_owned())
+        };
+        Some(format!(
+            "<row r=\"{row}\"><c r=\"A{row}\"{attrs}>{value}</c></row>{:64}",
+            ""
+        ))
+    });
+    let input = package(&xml, &[], "");
+    let mut book = LoadedWorkbook::with_options(
+        Cursor::new(input),
+        crabxl_xlsx::LoadOptions {
+            resources: crabxl_core::ResourceLimits {
+                max_row_cells: 1,
+                max_row_bytes: size_of::<crabxl_core::Row>() + cell_bytes + expected.heap_bytes(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let id = book.sheet_id("S").unwrap();
+    let sheet = book.sheet(id).unwrap();
+    assert_eq!(sheet.len(), ROWS as usize);
+    assert_eq!(sheet.get("A2".parse().unwrap()).unwrap().value, expected);
+}
+
+#[test]
 fn large_sheets_read_all_rows_in_order() {
     let rows = read(&mut book(&sheet(|_| None)), ReadOptions::default()).unwrap();
     assert_eq!(rows.len(), ROWS as usize);

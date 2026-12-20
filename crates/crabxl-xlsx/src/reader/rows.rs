@@ -60,6 +60,7 @@ impl RowSink for WorksheetRow<'_> {
     fn begin(&mut self, _: RowIndex) {}
     fn clear(&mut self) {
         self.len = 0;
+        self.capacity = 0;
     }
     fn len(&self) -> usize {
         self.len
