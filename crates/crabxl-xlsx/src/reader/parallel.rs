@@ -58,6 +58,8 @@ struct Context {
     strings: Mutex<Option<StringTable>>,
     /// Check that rows are plain without decoding their cells.
     validate_only: bool,
+    /// The rows passed that check before, so only find where each ends.
+    checked: bool,
 }
 impl Context {
     /// The date kind of a style, as `StyleRead::kind` gives it, or None when
@@ -113,7 +115,11 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
         let mut unresolved = Vec::new();
         let mut payload = 0usize;
         let mut first_text = None;
-        if !empty {
+        if !empty && context.checked {
+            // Checked rows hold only cells, whose text cannot contain `<`.
+            let end = memchr::memmem::find(bytes, b"</row>")?;
+            bytes = &bytes[end + b"</row>".len()..];
+        } else if !empty {
             let mut buffer = itoa::Buffer::new();
             let row_digits = buffer.format(index.get() + 1).as_bytes();
             let mut next_column = 0;
@@ -336,14 +342,20 @@ impl Pipeline {
                 epoch,
                 strings: Mutex::new(strings),
                 validate_only: false,
+                checked: false,
             },
         ))
     }
 
     /// Start a pipeline that checks that rows are plain. Uses worker threads
     /// when `parallel` is true and workers are available; otherwise validates
-    /// blocks inline on the calling thread.
-    pub(crate) fn validator(limits: &crabxl_core::ResourceLimits, parallel: bool) -> Self {
+    /// blocks inline on the calling thread. `checked` trusts that the same
+    /// bytes passed this check under the same limits.
+    pub(crate) fn validator(
+        limits: &crabxl_core::ResourceLimits,
+        parallel: bool,
+        checked: bool,
+    ) -> Self {
         let workers = if parallel {
             worker_count().unwrap_or(0)
         } else {
@@ -360,6 +372,7 @@ impl Pipeline {
                 epoch: DateEpoch::Windows1900,
                 strings: Mutex::new(None),
                 validate_only: true,
+                checked,
             },
         )
     }
@@ -536,6 +549,7 @@ mod tests {
             epoch: DateEpoch::Windows1900,
             strings: Mutex::new(None),
             validate_only: false,
+            checked: false,
         }
     }
     fn rows(xml: &str, capture: bool) -> Option<Vec<(u32, usize)>> {

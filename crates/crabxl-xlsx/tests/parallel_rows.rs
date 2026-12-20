@@ -415,5 +415,25 @@ fn appends_go_after_the_last_row() {
         let row = book.append(id, vec![CellValue::Integer(1)]).unwrap();
         assert_eq!(row.get(), ROWS + 10, "formula: {formula}");
         assert!(!book.is_materialized(id));
+        // Saving copies the rows the append scan checked and rewrites edits.
+        book.set_value(id, "B30000".parse().unwrap(), CellValue::Integer(200))
+            .unwrap();
+        let (saved, _) = book
+            .save(Cursor::new(Vec::new()), Default::default())
+            .unwrap();
+        let mut reader = WorkbookReader::new(Cursor::new(saved.into_inner())).unwrap();
+        let rows = read(&mut reader, ReadOptions::default()).unwrap();
+        assert_eq!(rows.len(), ROWS as usize + 2, "formula: {formula}");
+        for row in &rows {
+            match row.index.get() + 1 {
+                30_000 => assert_eq!(row.cells[1].value, CellValue::Integer(200)),
+                n if formula && n == middle => {
+                    assert!(matches!(row.cells[0].value, CellValue::Formula(_)));
+                }
+                n if n == ROWS || n == ROWS + 10 => assert!(row.cells.is_empty()),
+                n if n == ROWS + 11 => assert_eq!(row.cells[0].value, CellValue::Integer(1)),
+                _ => assert_plain(row),
+            }
+        }
     }
 }

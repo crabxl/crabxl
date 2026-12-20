@@ -701,6 +701,11 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                             iso_dates: self.dates.1,
                             non_finite: self.options.non_finite,
                             copying: false,
+                            checked_rows: self.checked_rows.get(part.name.as_ref())
+                                == Some(&(
+                                    self.options.resources.max_xml_event_bytes,
+                                    self.options.resources.max_cell_bytes,
+                                )),
                         },
                     )
                 } else if workbook {
@@ -1006,6 +1011,7 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                                 iso_dates: self.dates.1,
                                 non_finite: self.options.non_finite,
                                 copying: true,
+                                checked_rows: false,
                             },
                         )?
                     } else {

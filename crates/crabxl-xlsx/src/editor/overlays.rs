@@ -394,6 +394,11 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         }
     }
     /// Row after the last pending inserted cell of a worksheet, or zero.
+    /// Every row of this source part passed the plain-row check under these
+    /// event and cell byte limits, so saves only need to find the rows.
+    pub(crate) fn rows_checked(&mut self, part: String, limits: (usize, usize)) {
+        self.checked_rows.insert(part, limits);
+    }
     pub(crate) fn pending_row_extent(&self, sheet: &str) -> u32 {
         self.book
             .sheets()

@@ -25,6 +25,16 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
     pub(crate) fn rows_only(&mut self) {
         self.rows_only = true;
     }
+    /// After a `rows_only` read, the part and the limits under which every
+    /// row passed the plain-row check, if they all did.
+    pub(crate) fn rows_checked(&self) -> Option<(&str, (usize, usize))> {
+        self.rows_checked.then(|| {
+            (
+                self.xml.part(),
+                (self.limits.max_xml_event_bytes, self.limits.max_cell_bytes),
+            )
+        })
+    }
     /// Borrow captured declarations; complete results require full consumption.
     pub fn merge_ranges(&self) -> &[crabxl_core::CellRange] {
         &self.merge_ranges

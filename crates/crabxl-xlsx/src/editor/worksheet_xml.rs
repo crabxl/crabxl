@@ -262,6 +262,8 @@ pub(super) struct WorksheetRewrite<'a> {
     pub(super) iso_dates: bool,
     pub(super) non_finite: crate::NonFiniteWritePolicy,
     pub(super) copying: bool,
+    /// The source rows already passed the plain-row check.
+    pub(super) checked_rows: bool,
     pub(super) data_only: bool,
     pub(super) metadata_counts: Option<(usize, usize)>,
 }
@@ -287,6 +289,7 @@ pub(super) fn patch_worksheet<R: Read + Seek, W: Write>(
         iso_dates,
         non_finite,
         copying,
+        checked_rows,
         data_only,
         metadata_counts,
     } = rewrite;
@@ -373,6 +376,7 @@ pub(super) fn patch_worksheet<R: Read + Seek, W: Write>(
                     plain_rows = Some(crate::reader::parallel::Pipeline::validator(
                         &limits,
                         part_size >= crate::reader::parallel::MIN_PART_BYTES,
+                        checked_rows,
                     ));
                 }
             }

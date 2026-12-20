@@ -220,7 +220,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .saturating_add(self.mapping_bytes())
             .saturating_add(self.package_extra_bytes());
         let name = self.sheets[index].name.clone();
-        let (extent, merged) = {
+        let (extent, merged, checked) = {
             let mut rows = self.editor.book.rows_with_catalog_allowance(
                 &name,
                 self.options.read.clone(),
@@ -238,8 +238,14 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 extent = extent.max(row.index.get() + 1);
                 row.cells.clear();
             }
-            (extent, !rows.take_merge_ranges().is_empty())
+            let checked = rows
+                .rows_checked()
+                .map(|(part, limits)| (part.to_owned(), limits));
+            (extent, !rows.take_merge_ranges().is_empty(), checked)
         };
+        if let Some((part, limits)) = checked {
+            self.editor.rows_checked(part, limits);
+        }
         self.rebalance()?;
         Ok((!merged).then_some(extent))
     }

@@ -12,7 +12,11 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             if self.part_size >= super::parallel::MIN_PART_BYTES && self.xml.at_spreadsheet_depth(2)
             {
                 self.parallel = if self.rows_only {
-                    Some(super::parallel::Pipeline::validator(&self.limits, true))
+                    Some(super::parallel::Pipeline::validator(
+                        &self.limits,
+                        true,
+                        false,
+                    ))
                 } else {
                     super::parallel::Pipeline::start(
                         &self.options,
@@ -127,6 +131,10 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 super::parallel::Next::Row(parsed) => parsed,
                 super::parallel::Next::End(rest) | super::parallel::Next::Fallback(rest) => {
                     self.parallel = None;
+                    // Every row passed the check when none is left for the event
+                    // reader; a fallback starts with the rejected rows.
+                    self.rows_checked =
+                        self.rows_only && rest.trim_ascii_start().starts_with(b"</sheetData");
                     self.xml.unread(rest);
                     return Ok(None);
                 }

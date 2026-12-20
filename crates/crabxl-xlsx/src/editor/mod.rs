@@ -13,7 +13,7 @@ use quick_xml::{
     events::{BytesStart, Event},
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, Write},
     path::Path,
@@ -228,6 +228,9 @@ pub struct WorkbookEditor<R: Read + Seek = File> {
     patch_cells: usize,
     signed: bool,
     calc_chain_parts: HashSet<String>,
+    /// Worksheet parts whose rows all passed the plain-row check, with the
+    /// event and cell byte limits of that check.
+    checked_rows: HashMap<String, (usize, usize)>,
     chain_removals: HashSet<String>,
     workbook_relationships: String,
     allowance: MemoryAllowance,
@@ -406,6 +409,7 @@ impl<R: Read + Seek> WorkbookEditor<R> {
             patch_cells: 0,
             signed,
             calc_chain_parts,
+            checked_rows: HashMap::new(),
             chain_removals,
             workbook_relationships,
             allowance,
