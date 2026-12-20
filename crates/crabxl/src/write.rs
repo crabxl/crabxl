@@ -89,9 +89,34 @@ pub struct Writer {
 impl Writer {
     /// Write to a path. [`Writer::finish`] replaces the file atomically.
     pub fn create(path: impl AsRef<Path>, options: &WriteOptions) -> Result<Self> {
-        let mut writer = Self::new(options)?;
-        writer.target = Some(path.as_ref().to_owned());
-        Ok(writer)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let target = path.as_ref().to_owned();
+            let inner = WorkbookWriter::create_file(
+                &target,
+                crabxl_xlsx::WriteOptions {
+                    compression_level: options.compression,
+                    temp_directory: options.temp_directory.clone(),
+                    buffer_bytes: 256 * 1024,
+                    ..Default::default()
+                },
+            )?;
+            Ok(Self {
+                inner,
+                target: Some(target),
+                sheets: Vec::new(),
+                styles: HashMap::new(),
+                temporal: HashMap::new(),
+                plain: Style::new(),
+                row: Vec::new(),
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut writer = Self::new(options)?;
+            writer.target = Some(path.as_ref().to_owned());
+            Ok(writer)
+        }
     }
     /// Write to a target you pass to [`Writer::finish_into`].
     pub fn new(options: &WriteOptions) -> Result<Self> {
@@ -226,8 +251,16 @@ impl Writer {
             )
         })?;
         self.close_all()?;
-        let inner = self.inner;
-        crabxl_xlsx::write_atomically(target, |file| inner.finish(file).map(|_| ()))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = target;
+            self.inner.finish_file()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let inner = self.inner;
+            crabxl_xlsx::write_atomically(target, |file| inner.finish(file).map(|_| ()))
+        }
     }
     /// Finish every sheet and write the workbook to `output`.
     pub fn finish_into<W: Write + Seek>(mut self, output: W) -> Result<W> {

@@ -545,7 +545,9 @@ impl WorkbookWriter {
             + self
                 .sheets
                 .iter()
-                .map(|sheet| sheet.name.capacity() + sheet.file.path_bytes())
+                .map(|sheet| {
+                    sheet.name.capacity() + sheet.file.as_ref().map_or(0, NamedSpool::path_bytes)
+                })
                 .sum::<usize>()
             + self.active.as_ref().map_or(0, |sheet| {
                 sheet.name.capacity()

@@ -3150,3 +3150,84 @@ fn write_row_with_matches_write_row_enforces_limits_and_is_atomic() {
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::LimitExceeded);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn direct_zip_streams_data_descriptors_falls_back_for_interleaved_and_aborts_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Sequential multi-sheet + interleaved fallback + bit-3 data descriptor verification.
+    let path = dir.path().join("direct.xlsx");
+    let mut w = WorkbookWriter::create_file(&path, WriteOptions::default()).unwrap();
+    let s1 = w.start_interleaved_sheet("First").unwrap();
+    w.write_row_with(RowIndex::new(0).unwrap(), |cells| {
+        cells.integer(42)?;
+        cells.text("hello")?;
+        cells.number(3.5)
+    })
+    .unwrap();
+    // Second sheet opened while First is still active -> automatically falls back to spool.
+    let s2 = w.start_interleaved_sheet("Second").unwrap();
+    w.write_row_with(RowIndex::new(0).unwrap(), |cells| {
+        cells.text("interleaved")?;
+        cells.boolean(true)
+    })
+    .unwrap();
+    w.activate_sheet(s1).unwrap();
+    w.write_row_with(RowIndex::new(1).unwrap(), |cells| {
+        cells.integer(99)?;
+        cells.text("second_row")
+    })
+    .unwrap();
+    w.close_interleaved_sheet(s1).unwrap();
+    w.close_interleaved_sheet(s2).unwrap();
+    w.finish_file().unwrap();
+
+    // Verify raw ZIP local header on sheet1 has bit-3 (0x0008) data descriptor flag.
+    let raw = std::fs::read(&path).unwrap();
+    assert_eq!(&raw[0..4], &0x0403_4b50u32.to_le_bytes());
+    let flags = u16::from_le_bytes([raw[6], raw[7]]);
+    assert_ne!(flags & 0x0008, 0, "sheet1 should use bit-3 data descriptor");
+
+    // Round-trip through CrabXL's own WorkbookReader.
+    let mut reader = WorkbookReader::open(&path).unwrap();
+    assert_eq!(reader.sheets().len(), 2);
+    let r1 = reader.read_sheet("First").unwrap().rows;
+    assert_eq!(r1.len(), 2);
+    assert_eq!(r1[0].cells[0].value, CellValue::Integer(42));
+    assert_eq!(r1[0].cells[1].value, CellValue::text("hello"));
+    assert_eq!(r1[0].cells[2].value, CellValue::Number(3.5));
+    assert_eq!(r1[1].cells[0].value, CellValue::Integer(99));
+    let r2 = reader.read_sheet("Second").unwrap().rows;
+    assert_eq!(r2.len(), 1);
+    assert_eq!(r2[0].cells[0].value, CellValue::text("interleaved"));
+    assert_eq!(r2[0].cells[1].value, CellValue::Boolean(true));
+
+    // 2. Stored (compression_level = 0) direct stream round-trips cleanly.
+    let stored_path = dir.path().join("stored.xlsx");
+    let mut ws = WorkbookWriter::create_file(
+        &stored_path,
+        WriteOptions {
+            compression_level: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ws.start_sheet("Stored").unwrap();
+    ws.write_row_with(RowIndex::new(0).unwrap(), |cells| cells.integer(7))
+        .unwrap();
+    ws.finish_file().unwrap();
+    let mut sr = WorkbookReader::open(&stored_path).unwrap();
+    let srows = sr.read_sheet("Stored").unwrap().rows;
+    assert_eq!(srows[0].cells[0].value, CellValue::Integer(7));
+
+    // 3. Aborting or dropping mid-stream leaves the target untouched.
+    let aborted_path = dir.path().join("aborted.xlsx");
+    std::fs::write(&aborted_path, b"original").unwrap();
+    let mut wa = WorkbookWriter::create_file(&aborted_path, WriteOptions::default()).unwrap();
+    wa.start_sheet("S").unwrap();
+    wa.write_row_with(RowIndex::new(0).unwrap(), |cells| cells.integer(1))
+        .unwrap();
+    wa.abort().unwrap();
+    assert_eq!(std::fs::read(&aborted_path).unwrap(), b"original");
+}

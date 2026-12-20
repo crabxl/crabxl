@@ -208,7 +208,7 @@ impl WorkbookWriter {
                             .live_events
                             .as_ref()
                             .map_or(0, live_hyperlinks::Events::heap_bytes)
-                        + sheet.file.path_bytes()
+                        + sheet.file.as_ref().map_or(0, NamedSpool::path_bytes)
                         + sheet.relationships.as_ref().map_or(0, Vec::capacity)
                         + sheet
                             .features

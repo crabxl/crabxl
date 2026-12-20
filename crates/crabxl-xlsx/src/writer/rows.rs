@@ -446,6 +446,28 @@ impl WorkbookWriter {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(active.output, SheetOutput::Raw(_))
+            && self.direct_zip.is_some()
+            && active.live_events.is_none()
+            && self.live_links.is_none()
+            && self.options.max_metadata_bytes == usize::MAX
+        {
+            let level = self
+                .options
+                .compression_level
+                .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
+            let direct_part = format!("xl/worksheets/sheet{}.xml", self.next_direct_sheet);
+            self.next_direct_sheet += 1;
+            if let Some(zip) = self.direct_zip.take()
+                && let Err(error) = active.output.upgrade_to_direct(zip, direct_part, level)
+            {
+                self.poisoned = true;
+                return Err(
+                    io_error("Cannot start direct worksheet ZIP stream", error).with_part(part())
+                );
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(active.output, SheetOutput::Raw(_))
             && active.bytes >= 256 * 1024
             && active.live_events.is_none()
             && self.live_links.is_none()
@@ -533,21 +555,37 @@ impl WorkbookWriter {
             .take()
             .ok_or_else(|| state("No active worksheet"))?;
         #[cfg(not(target_arch = "wasm32"))]
-        let (file, compressed_memory, compressed_level) =
-            active.output.finish().map_err(|error| {
+        let (file, direct_part, compressed_memory, compressed_level) =
+            match active.output.finish().map_err(|error| {
                 self.poisoned = true;
                 io_error("Cannot flush worksheet temporary file", error)
-            })?;
+            })? {
+                FinishedSheetOutput::Spool {
+                    file,
+                    memory,
+                    level,
+                } => (Some(file), None, memory, level),
+                FinishedSheetOutput::Direct {
+                    zip,
+                    part_name,
+                    level,
+                } => {
+                    self.direct_zip = Some(zip);
+                    (None, Some(part_name), None, Some(level))
+                }
+            };
         #[cfg(target_arch = "wasm32")]
-        let file = active.output.finish().map_err(|error| {
+        let file = Some(active.output.finish().map_err(|error| {
             self.poisoned = true;
             io_error("Cannot flush worksheet temporary file", error)
-        })?;
+        })?);
         self.sheets.push(StoredSheet {
             kind: crate::SheetKind::Worksheet,
             id: active.id,
             name: active.name,
             file,
+            #[cfg(not(target_arch = "wasm32"))]
+            direct_part,
             #[cfg(not(target_arch = "wasm32"))]
             compressed_level,
             #[cfg(not(target_arch = "wasm32"))]

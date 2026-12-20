@@ -147,7 +147,9 @@ struct StoredSheet {
     kind: crate::SheetKind,
     id: usize,
     name: String,
-    file: NamedSpool,
+    file: Option<NamedSpool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    direct_part: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     compressed_level: Option<u8>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -164,6 +166,8 @@ enum SheetOutput {
     #[cfg(not(target_arch = "wasm32"))]
     Deflate(Box<crate::parallel_deflate::DeflateSpool>),
     #[cfg(not(target_arch = "wasm32"))]
+    Direct(Box<crate::direct_zip::DirectSheetStream>),
+    #[cfg(not(target_arch = "wasm32"))]
     Transitioning,
 }
 impl SheetOutput {
@@ -171,7 +175,7 @@ impl SheetOutput {
         match self {
             Self::Raw(raw) => Ok(raw),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Deflate(_) | Self::Transitioning => Err(io::Error::other(
+            Self::Deflate(_) | Self::Direct(_) | Self::Transitioning => Err(io::Error::other(
                 "Cannot rewrite worksheet header after rows are compressed",
             )),
         }
@@ -182,6 +186,8 @@ impl SheetOutput {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Deflate(spool) => spool.path_bytes(),
             #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct(stream) => stream.path_bytes(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Transitioning => 0,
         }
     }
@@ -190,6 +196,8 @@ impl SheetOutput {
             Self::Raw(raw) => raw.capacity(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Deflate(spool) => spool.capacity(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct(stream) => stream.capacity(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Transitioning => 0,
         }
@@ -200,19 +208,39 @@ impl SheetOutput {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Deflate(spool) => Some(spool.into_file()),
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Transitioning => None,
+            Self::Direct(_) | Self::Transitioning => None,
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish(self) -> io::Result<(NamedSpool, Option<Vec<u8>>, Option<u8>)> {
+    fn finish(self) -> io::Result<FinishedSheetOutput> {
         match self {
             Self::Raw(raw) => raw
                 .into_inner()
-                .map(|file| (file, None, None))
+                .map(|file| FinishedSheetOutput::Spool {
+                    file,
+                    memory: None,
+                    level: None,
+                })
                 .map_err(io::IntoInnerError::into_error),
-            Self::Deflate(spool) => spool
-                .finish()
-                .map(|(file, memory, level)| (file, memory, Some(level))),
+            Self::Deflate(spool) => {
+                spool
+                    .finish()
+                    .map(|(file, memory, level)| FinishedSheetOutput::Spool {
+                        file,
+                        memory,
+                        level: Some(level),
+                    })
+            }
+            Self::Direct(stream) => {
+                let level = stream.level();
+                stream
+                    .finish()
+                    .map(|(zip, part_name)| FinishedSheetOutput::Direct {
+                        zip,
+                        part_name,
+                        level,
+                    })
+            }
             Self::Transitioning => Err(io::Error::other("Worksheet spool is unavailable")),
         }
     }
@@ -221,6 +249,30 @@ impl SheetOutput {
         match self {
             Self::Raw(raw) => raw.into_inner().map_err(io::IntoInnerError::into_error),
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn upgrade_to_direct(
+        &mut self,
+        zip: crate::direct_zip::DirectZip,
+        part_name: String,
+        level: u8,
+    ) -> io::Result<()> {
+        use std::io::Read;
+        if !matches!(self, Self::Raw(_)) {
+            return Ok(());
+        }
+        let Self::Raw(raw) = std::mem::replace(self, Self::Transitioning) else {
+            unreachable!()
+        };
+        let mut file = raw.into_inner().map_err(io::IntoInnerError::into_error)?;
+        file.rewind()?;
+        let mut header = Vec::new();
+        file.read_to_end(&mut header)?;
+        drop(file);
+        let mut stream = zip.start_stream(part_name, level)?;
+        stream.write_all(&header)?;
+        *self = Self::Direct(Box::new(stream));
+        Ok(())
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn upgrade_to_deflate(
@@ -256,6 +308,8 @@ impl Write for SheetOutput {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Deflate(spool) => spool.write(buf),
             #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct(stream) => stream.write(buf),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Transitioning => Err(io::Error::other("Worksheet spool is unavailable")),
         }
     }
@@ -264,6 +318,8 @@ impl Write for SheetOutput {
             Self::Raw(raw) => raw.write_all(buf),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Deflate(spool) => spool.write_all(buf),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct(stream) => stream.write_all(buf),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Transitioning => Err(io::Error::other("Worksheet spool is unavailable")),
         }
@@ -274,9 +330,24 @@ impl Write for SheetOutput {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Deflate(spool) => spool.flush(),
             #[cfg(not(target_arch = "wasm32"))]
+            Self::Direct(stream) => stream.flush(),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Transitioning => Ok(()),
         }
     }
+}
+#[cfg(not(target_arch = "wasm32"))]
+enum FinishedSheetOutput {
+    Spool {
+        file: NamedSpool,
+        memory: Option<Vec<u8>>,
+        level: Option<u8>,
+    },
+    Direct {
+        zip: crate::direct_zip::DirectZip,
+        part_name: String,
+        level: u8,
+    },
 }
 struct ActiveSheet {
     id: usize,
@@ -334,6 +405,10 @@ pub struct WorkbookWriter {
     workbook_features: Option<Box<crabxl_core::WorkbookFeatures>>,
     metadata_counts: Option<(usize, usize)>,
     annotation_maxima: (usize, usize),
+    #[cfg(not(target_arch = "wasm32"))]
+    direct_zip: Option<crate::direct_zip::DirectZip>,
+    #[cfg(not(target_arch = "wasm32"))]
+    next_direct_sheet: usize,
 }
 // Constructor-only ownership transfer: keep this bounded stack value unboxed
 // rather than adding a heap allocation that is immediately moved into the writer.
@@ -348,6 +423,17 @@ impl WorkbookWriter {
     /// Create a writer with explicit resource and temporary-directory options.
     pub fn new(options: WriteOptions) -> Result<Self> {
         Self::new_with_styles(options, StyleSource::Default)
+    }
+    /// Create a writer targeting `path` that streams sequential worksheets directly
+    /// into an atomic staging ZIP using data descriptors, avoiding worksheet spool copies.
+    /// Finish with [`WorkbookWriter::finish_file`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn create_file(path: impl AsRef<std::path::Path>, options: WriteOptions) -> Result<Self> {
+        let mut writer = Self::new_with_styles(options, StyleSource::Default)?;
+        let direct = crate::direct_zip::DirectZip::create(path, writer.options.buffer_bytes)
+            .map_err(|error| io_error("Cannot create direct XLSX staging file", error))?;
+        writer.direct_zip = Some(direct);
+        Ok(writer)
     }
     /// Adopt source tables and preserve their component/format IDs in a new package.
     /// Automatic date formats register after existing records rather than using fixed IDs.
@@ -496,6 +582,10 @@ impl WorkbookWriter {
             metadata_counts: None,
             annotation_maxima: (0, 0),
             view_index: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            direct_zip: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            next_direct_sheet: 1,
         };
         if writer.style_bytes() > writer.options.max_metadata_bytes {
             return Err(limit("Writer metadata budget exceeded"));
@@ -601,14 +691,58 @@ fn start_part<W: Write + Seek>(
         .map_err(|error| zip_error("Cannot start XLSX part", error).with_part(part))
 }
 
-fn write_part<W: Write + Seek>(
-    zip: &mut ZipWriter<W>,
+trait PackageSink {
+    type PartWriter: Write;
+    fn write_part(
+        &mut self,
+        name: &str,
+        options: SimpleFileOptions,
+        write: impl FnOnce(&mut Self::PartWriter) -> io::Result<()>,
+    ) -> Result<()>;
+}
+impl<W: Write + Seek> PackageSink for ZipWriter<W> {
+    type PartWriter = Self;
+    fn write_part(
+        &mut self,
+        name: &str,
+        options: SimpleFileOptions,
+        write: impl FnOnce(&mut Self::PartWriter) -> io::Result<()>,
+    ) -> Result<()> {
+        start_part(self, name, options)?;
+        write(self)
+            .map_err(|error| io_error("Cannot write XLSX metadata part", error).with_part(name))
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+struct DirectPackageSink<'a> {
+    zip: &'a mut crate::direct_zip::DirectZip,
+    level: u8,
+    buf: Vec<u8>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl PackageSink for DirectPackageSink<'_> {
+    type PartWriter = Vec<u8>;
+    fn write_part(
+        &mut self,
+        name: &str,
+        _options: SimpleFileOptions,
+        write: impl FnOnce(&mut Self::PartWriter) -> io::Result<()>,
+    ) -> Result<()> {
+        self.buf.clear();
+        write(&mut self.buf)
+            .map_err(|error| io_error("Cannot encode XLSX metadata part", error).with_part(name))?;
+        self.zip
+            .write_part_bytes(name, self.level, &self.buf)
+            .map_err(|error| io_error("Cannot write XLSX metadata part", error).with_part(name))
+    }
+}
+fn write_part<S: PackageSink>(
+    zip: &mut S,
     name: &str,
     options: SimpleFileOptions,
-    write: impl FnOnce(&mut ZipWriter<W>) -> io::Result<()>,
+    write: impl FnOnce(&mut S::PartWriter) -> io::Result<()>,
 ) -> Result<()> {
-    start_part(zip, name, options)?;
-    write(zip).map_err(|error| io_error("Cannot write XLSX metadata part", error).with_part(name))
+    zip.write_part(name, options, write)
 }
 fn writer_style_error(error: Error) -> Error {
     if error.kind() == ErrorKind::MemoryBudgetExceeded {
@@ -622,9 +756,59 @@ fn writer_style_error(error: Error) -> Error {
     }
 }
 
-fn package_metadata<W: Write + Seek>(
-    zip: &mut ZipWriter<W>,
+fn assign_sheet_parts(sheets: &[StoredSheet]) -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut used: Vec<&str> = sheets
+            .iter()
+            .filter_map(|s| s.direct_part.as_deref())
+            .collect();
+        let mut next_ws = 1usize;
+        let mut next_cs = 1usize;
+        let mut out = Vec::with_capacity(sheets.len());
+        for sheet in sheets {
+            if let Some(part) = &sheet.direct_part {
+                out.push(part.clone());
+            } else if sheet.kind == crate::SheetKind::ChartSheet {
+                let candidate = format!("xl/chartsheets/sheet{next_cs}.xml");
+                next_cs += 1;
+                out.push(candidate);
+            } else {
+                loop {
+                    let candidate = format!("xl/worksheets/sheet{next_ws}.xml");
+                    next_ws += 1;
+                    if !used.iter().any(|u| *u == candidate) {
+                        out.push(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = &mut used;
+        out
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        sheets
+            .iter()
+            .enumerate()
+            .map(|(index, sheet)| {
+                let folder = if sheet.kind == crate::SheetKind::ChartSheet {
+                    "chartsheets"
+                } else {
+                    "worksheets"
+                };
+                format!("xl/{folder}/sheet{}.xml", index + 1)
+            })
+            .collect()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn package_metadata<S: PackageSink>(
+    zip: &mut S,
     sheets: &[StoredSheet],
+    sheet_parts: &[String],
     styles: &StyleCatalog,
     configuration: &WriteOptions,
     options: SimpleFileOptions,
@@ -695,16 +879,15 @@ fn package_metadata<W: Write + Seek>(
         if theme.is_some() {
             zip.write_all(b"<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>")?;
         }
-        for (index, sheet) in sheets.iter().enumerate() {
-            let index = index + 1;
-            let (folder, kind) = if sheet.kind == crate::SheetKind::ChartSheet {
-                ("chartsheets", "chartsheet")
+        for (sheet, part) in sheets.iter().zip(sheet_parts.iter()) {
+            let kind = if sheet.kind == crate::SheetKind::ChartSheet {
+                "chartsheet"
             } else {
-                ("worksheets", "worksheet")
+                "worksheet"
             };
             write!(
                 zip,
-                "<Override PartName=\"/xl/{folder}/sheet{index}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.{kind}+xml\"/>"
+                "<Override PartName=\"/{part}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.{kind}+xml\"/>"
             )?;
         }
         let mut vml = false;
@@ -786,16 +969,17 @@ fn package_metadata<W: Write + Seek>(
     }
     write_part(zip, "xl/_rels/workbook.xml.rels", options, |zip| {
         zip.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">")?;
-        for (index, sheet) in sheets.iter().enumerate() {
+        for (index, (sheet, part)) in sheets.iter().zip(sheet_parts.iter()).enumerate() {
             let index = index + 1;
-            let (folder, kind) = if sheet.kind == crate::SheetKind::ChartSheet {
-                ("chartsheets", "chartsheet")
+            let kind = if sheet.kind == crate::SheetKind::ChartSheet {
+                "chartsheet"
             } else {
-                ("worksheets", "worksheet")
+                "worksheet"
             };
+            let target = part.strip_prefix("xl/").unwrap_or(part);
             write!(
                 zip,
-                "<Relationship Id=\"rId{index}\" Type=\"{REL}/{kind}\" Target=\"{folder}/sheet{index}.xml\"/>"
+                "<Relationship Id=\"rId{index}\" Type=\"{REL}/{kind}\" Target=\"{target}\"/>"
             )?;
         }
         for rel in &workbook_output.relationships {
@@ -905,14 +1089,12 @@ fn package_metadata<W: Write + Seek>(
         crate::styles::write_styles(zip, styles, style_attributes)
     })?;
     for part in &workbook_output.parts {
-        start_part(
+        write_part(
             zip,
             &part.name,
             options.large_file(part.bytes.len() >= u64::from(u32::MAX)),
+            |out| part.bytes.write_to(out).map(|_| ()),
         )?;
-        part.bytes.write_to(zip).map_err(|error| {
-            io_error("Cannot write workbook feature graph", error).with_part(&part.name)
-        })?;
     }
     Ok(())
 }

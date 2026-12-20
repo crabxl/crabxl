@@ -1,6 +1,8 @@
 //! XLSX package discovery and bounded scalar worksheet streaming.
 
 mod adaptive;
+#[cfg(not(target_arch = "wasm32"))]
+mod direct_zip;
 mod encode;
 mod formula_codec;
 mod package;
