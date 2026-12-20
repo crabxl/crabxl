@@ -3246,3 +3246,51 @@ fn direct_zip_streams_data_descriptors_falls_back_for_interleaved_and_aborts_ato
     let arows = ar.read_sheet("Alt").unwrap().rows;
     assert_eq!(arows[0].cells[0].value, CellValue::Integer(123));
 }
+
+#[test]
+fn write_row_with_direct_in_buf_rolls_back_atomically() {
+    use crabxl_core::{CellStyle, ExcelDateTime, RowIndex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("direct_rollback.xlsx");
+    let mut w = WorkbookWriter::create_file(&path, WriteOptions::default()).unwrap();
+    let date_style = w
+        .register_style(CellStyle {
+            number_format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    w.start_sheet("Data").unwrap();
+    let date = ExcelDateTime::from_ymd(2024, 3, 15).unwrap();
+    // Row 0 upgrades the sheet to SheetOutput::Direct.
+    w.write_row_with(RowIndex::new(0).unwrap(), |cells| {
+        cells.integer(1)?;
+        cells.date(&date, date_style)
+    })
+    .unwrap();
+    // Row 1 writes directly into DirectSheetStream::in_buf, then fails mid-row; nothing may commit.
+    let err = w
+        .write_row_with(RowIndex::new(1).unwrap(), |cells| {
+            cells.integer(999)?;
+            cells.text("should_not_appear")?;
+            cells.number(f64::NAN)
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), crabxl_core::ErrorKind::InvalidData);
+    // Retrying row 1 succeeds cleanly with no partial bytes from the aborted attempt.
+    w.write_row_with(RowIndex::new(1).unwrap(), |cells| {
+        cells.integer(2)?;
+        cells.number(4.5)?;
+        cells.date(&date, date_style)
+    })
+    .unwrap();
+    w.finish_file().unwrap();
+
+    let mut reader = WorkbookReader::open(&path).unwrap();
+    let rows = reader.read_sheet("Data").unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].cells[0].value, CellValue::Integer(1));
+    assert_eq!(rows[1].cells[0].value, CellValue::Integer(2));
+    assert_eq!(rows[1].cells[1].value, CellValue::Number(4.5));
+    assert!(matches!(rows[1].cells[2].value, CellValue::DateTime(_)));
+}

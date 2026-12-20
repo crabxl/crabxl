@@ -284,6 +284,7 @@ pub struct RowWriter<'a, 'b> {
 }
 
 impl RowWriter<'_, '_> {
+    #[inline(always)]
     fn next(&mut self, written: Result<()>) -> Result<()> {
         written?;
         self.column += 1;
@@ -304,12 +305,14 @@ impl RowWriter<'_, '_> {
         self.next(written)
     }
     /// Write an integer.
+    #[inline]
     pub fn integer(&mut self, value: i64) -> Result<()> {
         let written = self.cells.integer(value);
         self.next(written)
     }
     /// Write a number. NaN and infinity are rejected because XLSX cannot
     /// store them.
+    #[inline]
     pub fn number(&mut self, value: f64) -> Result<()> {
         if !value.is_finite() {
             return Err(self.invalid(Error::new(
@@ -321,11 +324,13 @@ impl RowWriter<'_, '_> {
         self.next(written)
     }
     /// Write `TRUE` or `FALSE`.
+    #[inline]
     pub fn boolean(&mut self, value: bool) -> Result<()> {
         let written = self.cells.boolean(value);
         self.next(written)
     }
     /// Write text of at most 32,767 characters.
+    #[inline]
     pub fn text(&mut self, value: &str) -> Result<()> {
         // At most 32,767 bytes cannot be more characters; skip the count.
         if value.len() > 32_767 && value.chars().count() > 32_767 {
@@ -338,6 +343,7 @@ impl RowWriter<'_, '_> {
         self.next(written)
     }
     /// Write a date or time with the default number format of its kind.
+    #[inline]
     pub fn temporal(&mut self, value: &Temporal) -> Result<()> {
         let kind = value.0.kind();
         let Some(id) = self.dates[kind as usize] else {

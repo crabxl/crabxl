@@ -92,6 +92,19 @@ impl DirectZip {
         Ok(())
     }
 
+    /// Write large deflate/stored chunks straight to the staging file, skipping
+    /// `BufWriter`'s internal buffer copy while preserving ordering with headers.
+    fn write_large_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.len() >= 16 * 1024 {
+            self.writer.flush()?;
+            self.writer.get_mut().write_all(data)?;
+            self.offset = self.offset.saturating_add(data.len() as u64);
+            Ok(())
+        } else {
+            self.write_bytes(data)
+        }
+    }
+
     /// Begin streaming a worksheet entry directly into the output ZIP using a local
     /// file header with general-purpose bit 3 (data descriptor).
     pub(crate) fn start_stream(mut self, name: String, level: u8) -> io::Result<DirectSheetStream> {
@@ -351,6 +364,27 @@ impl DirectSheetStream {
         self.in_buf.capacity() + self.out_buf.capacity()
     }
 
+    /// Ensure at least `min_spare` bytes of spare capacity in `in_buf` and take it for direct
+    /// zero-copy row encoding. Always pair with [`Self::restore_in_buf`].
+    pub(crate) fn take_in_buf(&mut self, min_spare: usize) -> io::Result<Vec<u8>> {
+        if self.in_buf.capacity() - self.in_buf.len() < min_spare {
+            self.flush_in_buf()?;
+        }
+        Ok(std::mem::take(&mut self.in_buf))
+    }
+
+    pub(crate) fn restore_in_buf(&mut self, buf: Vec<u8>) {
+        self.in_buf = buf;
+    }
+
+    pub(crate) fn commit_in_buf_bytes(&mut self, added: u64) -> io::Result<()> {
+        self.uncompressed = self.uncompressed.saturating_add(added);
+        if self.in_buf.len() >= Self::IN_CHUNK {
+            self.flush_in_buf()?;
+        }
+        Ok(())
+    }
+
     fn flush_in_buf(&mut self) -> io::Result<()> {
         if self.in_buf.is_empty() {
             return Ok(());
@@ -361,7 +395,7 @@ impl DirectSheetStream {
             self.pump(&data, FlushCompress::None)
         } else {
             self.compressed = self.compressed.saturating_add(data.len() as u64);
-            self.zip.write_bytes(&data)
+            self.zip.write_large_bytes(&data)
         };
         self.in_buf = data;
         self.in_buf.clear();
@@ -383,7 +417,7 @@ impl DirectSheetStream {
                 || (flush == FlushCompress::Finish && !self.out_buf.is_empty())
             {
                 self.compressed = self.compressed.saturating_add(self.out_buf.len() as u64);
-                self.zip.write_bytes(&self.out_buf)?;
+                self.zip.write_large_bytes(&self.out_buf)?;
                 self.out_buf.clear();
             }
             let done = match flush {

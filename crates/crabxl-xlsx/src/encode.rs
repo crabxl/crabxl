@@ -62,6 +62,21 @@ impl StyleContext<'_> {
                 .map(|style| style.number_format.as_ref()),
         }
     }
+    #[inline]
+    fn is_registry_default_plain(&self) -> bool {
+        let Self::Registry { registry, .. } = self else {
+            return false;
+        };
+        let catalog = registry.catalog();
+        match catalog.cell_format(crabxl_core::StyleId::new(0)) {
+            None => true,
+            Some(format) if format.number_format_id == 0 => true,
+            Some(format) => match catalog.number_format(format.number_format_id) {
+                None | Some("General" | "") => true,
+                Some(fmt) => crabxl_core::classify_number_format(fmt).is_none(),
+            },
+        }
+    }
     fn iso_dates_for(&self, cell: CellView<'_>, requested: bool) -> bool {
         requested
             || matches!(self, Self::Catalog(_))
@@ -1317,6 +1332,26 @@ impl<'a> RowCells<'a> {
         encoding: ValueEncoding,
     ) -> Result<Self> {
         buffer.data.clear();
+        Self::start_append(
+            buffer,
+            row_index,
+            dimension,
+            maximum_cell,
+            maximum_cells,
+            styles,
+            encoding,
+        )
+    }
+
+    pub(crate) fn start_append(
+        buffer: &'a mut RowBuffer,
+        row_index: crabxl_core::RowIndex,
+        dimension: Option<&crabxl_core::RowDimension>,
+        maximum_cell: usize,
+        maximum_cells: usize,
+        styles: StyleContext<'a>,
+        encoding: ValueEncoding,
+    ) -> Result<Self> {
         let mut row_buf = itoa::Buffer::new();
         let formatted = row_buf.format(row_index.get() + 1).as_bytes();
         let mut row_digits = [0u8; 10];
@@ -1324,7 +1359,7 @@ impl<'a> RowCells<'a> {
         row_digits[..row_digits_len].copy_from_slice(formatted);
         if dimension.is_none()
             && buffer.data.len() + 10 + row_digits_len <= buffer.maximum
-            && buffer.data.capacity() >= 10 + row_digits_len
+            && buffer.data.capacity() - buffer.data.len() >= 10 + row_digits_len
         {
             buffer.data.extend_from_slice(b"<row r=\"");
             buffer.data.extend_from_slice(&row_digits[..row_digits_len]);
@@ -1342,11 +1377,7 @@ impl<'a> RowCells<'a> {
             .map_err(encode_io_error)?;
         }
         let style_count = styles.len();
-        let registry_styles = matches!(styles, StyleContext::Registry { .. })
-            && match styles.number_format(0) {
-                None | Some("General" | "") => true,
-                Some(fmt) => crabxl_core::classify_number_format(fmt).is_none(),
-            };
+        let registry_styles = styles.is_registry_default_plain();
         Ok(Self {
             buffer,
             row_index,
@@ -1547,6 +1578,25 @@ impl<'a> RowCells<'a> {
                     ok
                 };
                 if date_formatted {
+                    if self.can_fast_write(64)
+                        && let Ok(serial) = date.serial_in(self.encoding.epoch)
+                        && serial.is_finite()
+                    {
+                        self.advance_fast();
+                        let data = &mut self.buffer.data;
+                        data.extend_from_slice(b"<c s=\"");
+                        let mut sbuf = itoa::Buffer::new();
+                        data.extend_from_slice(sbuf.format(style_id).as_bytes());
+                        data.extend_from_slice(b"\"><v>");
+                        if serial.fract() == 0.0 && serial.abs() < 9_007_199_254_740_992.0 {
+                            let mut vbuf = itoa::Buffer::new();
+                            data.extend_from_slice(vbuf.format(serial as i64).as_bytes());
+                        } else {
+                            write_float_vec(data, serial);
+                        }
+                        data.extend_from_slice(b"</v></c>");
+                        return Ok(());
+                    }
                     return self.write_plain(Plain::StyledDate(date), style_id);
                 }
             }

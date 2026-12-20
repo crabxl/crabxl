@@ -91,6 +91,69 @@ impl WorkbookWriter {
             date_styles: self.date_styles,
             invalidate_caches: false,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if dimension.is_none()
+            && self.live_links.is_none()
+            && self.options.max_sheet_bytes == u64::MAX
+            && self.options.max_temp_bytes == u64::MAX
+            && let Some(active) = self.active.as_mut()
+            && active.columns_written
+            && active.live_events.is_none()
+            && let SheetOutput::Direct(stream) = &mut active.output
+        {
+            let in_buf = match stream.take_in_buf(4096) {
+                Ok(buf) => buf,
+                Err(error) => {
+                    self.poisoned = true;
+                    return Err(
+                        io_error("Cannot flush direct worksheet stream", error).with_part(part())
+                    );
+                }
+            };
+            let start = in_buf.len();
+            let mut direct_buf = RowBuffer {
+                data: in_buf,
+                maximum: start.saturating_add(self.options.max_row_bytes),
+            };
+            let result = (|| -> Result<(usize, (usize, usize))> {
+                let mut cells = crate::RowCells::start_append(
+                    &mut direct_buf,
+                    index,
+                    None,
+                    self.options.max_cell_bytes,
+                    self.options.max_row_cells,
+                    context,
+                    encoding,
+                )?;
+                f(&mut cells)?;
+                cells.finish()
+            })();
+            match result {
+                Ok((cell_count, annotation_maxima)) => {
+                    let length = (direct_buf.data.len() - start) as u64;
+                    stream.restore_in_buf(direct_buf.data);
+                    if let Err(error) = stream.commit_in_buf_bytes(length) {
+                        self.poisoned = true;
+                        return Err(io_error("Cannot spool worksheet row", error).with_part(part()));
+                    }
+                    active.bytes += length;
+                    active.last_row = Some(index);
+                    self.temporary_bytes += length;
+                    self.stats.peak_temp_bytes =
+                        self.stats.peak_temp_bytes.max(self.temporary_bytes);
+                    self.stats.rows += 1;
+                    self.annotation_maxima.0 = self.annotation_maxima.0.max(annotation_maxima.0);
+                    self.annotation_maxima.1 = self.annotation_maxima.1.max(annotation_maxima.1);
+                    self.stats.cells += cell_count as u64;
+                    return Ok(());
+                }
+                Err(error) => {
+                    direct_buf.data.truncate(start);
+                    stream.restore_in_buf(direct_buf.data);
+                    return Err(error.with_part(part()));
+                }
+            }
+        }
         let mut cells = crate::RowCells::start(
             &mut self.row_buffer,
             index,
