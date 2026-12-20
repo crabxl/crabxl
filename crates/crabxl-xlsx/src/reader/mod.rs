@@ -387,7 +387,7 @@ fn numeric_value(value: &str, exact: bool) -> Result<CellValue> {
     if value.is_empty() {
         return Ok(CellValue::Empty);
     }
-    if !value.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E')) {
+    if memchr::memchr3(b'.', b'e', b'E', value.as_bytes()).is_none() {
         return Ok(match value.parse::<i64>() {
             Ok(integer) => CellValue::Integer(integer),
             Err(_) => CellValue::BigInteger(Box::new(ExactInteger::parse(value)?)),
@@ -396,7 +396,10 @@ fn numeric_value(value: &str, exact: bool) -> Result<CellValue> {
     let number = fast_float2::parse::<f64, _>(value.as_bytes()).map_err(|error| {
         Error::caused_by(ErrorKind::InvalidData, "Invalid numeric cell value", error)
     })?;
-    if (exact || crabxl_core::ExactDecimal::exceeds_f64(value)) && number.is_finite() {
+    // A decimal or exponent marker leaves at most 17 digits in 18 bytes.
+    if number.is_finite()
+        && (exact || (value.len() > 18 && crabxl_core::ExactDecimal::exceeds_f64(value)))
+    {
         return Ok(CellValue::Decimal(Box::new(
             crabxl_core::ExactDecimal::parse(value)?,
         )));
@@ -426,6 +429,25 @@ fn boolean_value(value: &str) -> Result<CellValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_precision_at_the_short_decimal_boundary() -> Result<()> {
+        assert!(matches!(
+            numeric_value("1.2345678901234567", false)?,
+            CellValue::Number(_)
+        ));
+        for (value, exact) in [("1.23456789012345678", false), ("1.0", true)] {
+            let CellValue::Decimal(decimal) = numeric_value(value, exact)? else {
+                panic!("expected exact decimal: {value}");
+            };
+            assert_eq!(decimal.as_str(), value);
+        }
+        let CellValue::Number(zero) = numeric_value("-0.0", false)? else {
+            panic!("expected signed zero");
+        };
+        assert_eq!(zero.to_bits(), (-0.0f64).to_bits());
+        Ok(())
+    }
 
     fn header(tag: &str) -> Option<(String, u32, &'static str)> {
         let header = CellHeader::buffered(tag.as_bytes(), RowIndex::new(1).ok()?, 2, b"2")?;
