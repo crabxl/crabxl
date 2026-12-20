@@ -368,7 +368,7 @@ pub(crate) struct DeflateSpool {
 }
 impl DeflateSpool {
     const IN_CHUNK: usize = 256 * 1024;
-    const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
+    const MEMORY_LIMIT: usize = 1024 * 1024;
     pub(crate) fn new(
         file: crate::spool::NamedSpool,
         level: u8,

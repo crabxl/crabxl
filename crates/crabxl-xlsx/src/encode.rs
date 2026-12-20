@@ -1459,14 +1459,6 @@ pub(crate) fn write_xstring(output: &mut impl Write, text: &str) -> io::Result<(
 /// Fast-path finite float append directly to a `Vec<u8>`.
 #[inline]
 fn write_float_vec(output: &mut Vec<u8>, value: f64) {
-    if value.fract() == 0.0
-        && value.abs() < 9_007_199_254_740_992.0
-        && (value != 0.0 || !value.is_sign_negative())
-    {
-        let mut buf = itoa::Buffer::new();
-        output.extend_from_slice(buf.format(value as i64).as_bytes());
-        return;
-    }
     let mut formatter = zmij::Buffer::new();
     let text = formatter.format_finite(value).as_bytes();
     let abs = value.abs();
