@@ -273,6 +273,7 @@ impl CreatedSpools {
                         | CellValue::Error(_)
                 )
             }) {
+                self.check_fallback_cell_limits(workbook, id, &values)?;
                 self.materialize(workbook, id)?;
                 return workbook.sheet_mut(id)?.append(values);
             }
@@ -349,6 +350,8 @@ impl CreatedSpools {
                 );
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check_fallback_cell_limits(workbook, id, &values)?;
         workbook.sheet_mut(id)?.append(values)
     }
 
@@ -439,6 +442,35 @@ impl CreatedSpools {
             let _ = (workbook, id, &mut f);
             Ok(None)
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_fallback_cell_limits(
+        &self,
+        workbook: &Workbook,
+        id: SheetId,
+        values: &[CellValue],
+    ) -> Result<()> {
+        let row_cells = values
+            .iter()
+            .filter(|value| !matches!(value, CellValue::Empty))
+            .count();
+        let sheet_cells = self.spools.get(&id).map_or_else(
+            || workbook.sheet(id).map(Worksheet::len),
+            |s| Ok(s.cell_count()),
+        )?;
+        let total_cells = self.total_cell_count(workbook);
+        let max_new = self
+            .sheet_max_cells
+            .saturating_sub(sheet_cells)
+            .min(self.max_cells.saturating_sub(total_cells));
+        if row_cells > max_new {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                "Worksheet cell limit exceeded",
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]

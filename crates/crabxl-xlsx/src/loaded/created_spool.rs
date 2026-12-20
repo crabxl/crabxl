@@ -188,9 +188,12 @@ impl CreatedSheetSpool {
             Ok((row_cells, row_has_dates)) => {
                 let added = (buffer.data.len() - start) as u64;
                 let next_cells = self.cell_count.saturating_add(row_cells);
-                let next_text_bytes = self
-                    .estimated_text_bytes
-                    .saturating_add(usize::try_from(added).unwrap_or(usize::MAX));
+                let row_text_bytes = if row_cells == 0 {
+                    0
+                } else {
+                    usize::try_from(added).unwrap_or(usize::MAX)
+                };
+                let next_text_bytes = self.estimated_text_bytes.saturating_add(row_text_bytes);
                 if max_model_bytes != usize::MAX
                     && estimated_model_bytes_for(next_cells, next_text_bytes) > max_model_bytes
                 {
