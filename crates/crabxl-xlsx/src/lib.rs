@@ -18,6 +18,7 @@ pub use package::resolve_relationship_targets;
 pub use package::{SheetInfo, SheetKind, WorkbookReader};
 pub use reader::Rows;
 
+pub use encode::RowCells;
 pub use writer::{
     FormulaWritePolicy, NonFiniteWritePolicy, StyleWritePolicy, WorkbookWriter, WriteOptions,
     WriteStats,

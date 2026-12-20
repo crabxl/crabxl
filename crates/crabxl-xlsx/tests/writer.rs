@@ -3008,3 +3008,145 @@ fn escape_looking_text_is_protected_for_excel_and_excel_escapes_decode() {
     // Excel shows a bare _x0041_ as "A", so the underscore is escaped.
     assert!(xml.contains("a_x005F_x0041_b"), "{xml}");
 }
+
+#[test]
+fn write_row_with_matches_write_row_enforces_limits_and_is_atomic() {
+    use crabxl_core::{
+        Cell, CellAddress, CellStyle, ExcelDateTime, Formula, Row, RowDimension, RowIndex, StyleId,
+    };
+
+    let date = ExcelDateTime::from_ymd(2024, 6, 15).unwrap();
+    let formula = CellValue::Formula(Box::new(Formula::new("SUM(A1:B1)", None).unwrap()));
+    let mut dim0 = RowDimension::new(RowIndex::new(0).unwrap());
+    dim0.height = Some(24.0);
+    let mut dim2 = RowDimension::new(RowIndex::new(2).unwrap());
+    dim2.height = Some(18.0);
+
+    // 1. Byte-for-byte worksheet XML parity with write_row across sequential cells,
+    // blanks (gaps that require explicit r=), styled dates, fallback value(), and row dimensions.
+    let mut w_ref = WorkbookWriter::new(WriteOptions::default()).unwrap();
+    let date_style_ref = w_ref
+        .register_style(CellStyle {
+            number_format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let id_ref = w_ref.start_interleaved_sheet("Data").unwrap();
+    w_ref
+        .set_interleaved_row_dimension(id_ref, dim0.clone())
+        .unwrap();
+    w_ref
+        .set_interleaved_row_dimension(id_ref, dim2.clone())
+        .unwrap();
+    w_ref
+        .write_row(&Row {
+            index: RowIndex::new(2).unwrap(),
+            cells: vec![
+                Cell {
+                    address: CellAddress::new(2, 0).unwrap(),
+                    value: CellValue::Integer(42),
+                    style: StyleId::new(0),
+                },
+                Cell {
+                    address: CellAddress::new(2, 1).unwrap(),
+                    value: CellValue::Number(1.5),
+                    style: StyleId::new(0),
+                },
+                Cell {
+                    address: CellAddress::new(2, 3).unwrap(),
+                    value: CellValue::Boolean(true),
+                    style: StyleId::new(0),
+                },
+                Cell {
+                    address: CellAddress::new(2, 4).unwrap(),
+                    value: CellValue::text("  hi & <ok>  "),
+                    style: StyleId::new(0),
+                },
+                Cell {
+                    address: CellAddress::new(2, 5).unwrap(),
+                    value: CellValue::DateTime(Box::new(date)),
+                    style: date_style_ref,
+                },
+                Cell {
+                    address: CellAddress::new(2, 6).unwrap(),
+                    value: formula.clone(),
+                    style: StyleId::new(0),
+                },
+            ],
+        })
+        .unwrap();
+    let bytes_ref = w_ref.finish(Cursor::new(Vec::new())).unwrap().into_inner();
+
+    let mut w_new = WorkbookWriter::new(WriteOptions::default()).unwrap();
+    let date_style_new = w_new
+        .register_style(CellStyle {
+            number_format: "yyyy-mm-dd".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let id_new = w_new.start_interleaved_sheet("Data").unwrap();
+    w_new.set_interleaved_row_dimension(id_new, dim0).unwrap();
+    w_new.set_interleaved_row_dimension(id_new, dim2).unwrap();
+
+    // 2. Atomicity: a failed write_row_with (e.g. non-finite float or XML 1.0 forbidden char)
+    // must commit nothing so the caller can retry/fall back on the same row index.
+    let err = w_new
+        .write_row_with(RowIndex::new(2).unwrap(), |cells| {
+            cells.integer(1)?;
+            cells.number(f64::NAN)
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    let err = w_new
+        .write_row_with(RowIndex::new(2).unwrap(), |cells| cells.text("bad\x00char"))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    let err = w_new
+        .write_row_with(RowIndex::new(2).unwrap(), |cells| {
+            cells.date(&date, StyleId::new(999))
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+    // Retry the same row index after errors: must succeed and match write_row byte-for-byte.
+    w_new
+        .write_row_with(RowIndex::new(2).unwrap(), |cells| {
+            cells.integer(42)?;
+            cells.number(1.5)?;
+            cells.blank()?;
+            cells.boolean(true)?;
+            cells.text("  hi & <ok>  ")?;
+            cells.date(&date, date_style_new)?;
+            cells.value(&formula, StyleId::new(0))
+        })
+        .unwrap();
+    let bytes_new = w_new.finish(Cursor::new(Vec::new())).unwrap().into_inner();
+
+    let read_sheet_xml = |bytes: Vec<u8>| {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("xl/worksheets/sheet1.xml").unwrap(),
+            &mut xml,
+        )
+        .unwrap();
+        xml
+    };
+    assert_eq!(read_sheet_xml(bytes_new), read_sheet_xml(bytes_ref));
+
+    // 3. Row cell-count limit is enforced identically.
+    let mut w_lim = WorkbookWriter::new(WriteOptions {
+        max_row_cells: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    w_lim.start_sheet("Lim").unwrap();
+    let err = w_lim
+        .write_row_with(RowIndex::new(0).unwrap(), |cells| {
+            cells.integer(1)?;
+            cells.integer(2)?;
+            cells.integer(3)
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+}

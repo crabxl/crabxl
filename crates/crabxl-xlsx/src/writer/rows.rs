@@ -6,6 +6,106 @@
 use super::*;
 
 impl WorkbookWriter {
+    /// Write a row by streaming cells directly into the active row buffer in
+    /// ascending column order without allocating intermediate cell vectors.
+    ///
+    /// Pending row dimensions before `index` are flushed first, and all cell,
+    /// row, sheet, and temporary-byte limits behave identically to [`Self::write_row`].
+    /// If `f` returns an error (or encoding fails), nothing of `index` is committed
+    /// so the caller may retry or fall back.
+    pub fn write_row_with(
+        &mut self,
+        index: RowIndex,
+        f: impl FnOnce(&mut crate::RowCells<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_open()?;
+        let active = self
+            .active
+            .as_ref()
+            .ok_or_else(|| state("Start a worksheet before writing rows"))?;
+        if active.last_row.is_some_and(|previous| index <= previous) {
+            return Err(state("Sequential writer cannot revisit a flushed row"));
+        }
+        let dimension = if active.dimensions.rows().is_empty() {
+            None
+        } else {
+            loop {
+                let active = self
+                    .active
+                    .as_ref()
+                    .ok_or_else(|| state("No active worksheet"))?;
+                let dimensions = active.dimensions.rows();
+                let next = active.last_row.map_or(0, |last| {
+                    dimensions.partition_point(|dimension| dimension.index <= last)
+                });
+                let dimension = dimensions
+                    .get(next)
+                    .filter(|dimension| dimension.index < index)
+                    .cloned();
+                let Some(dimension) = dimension else {
+                    break;
+                };
+                self.write_cells_with_dimension(
+                    dimension.index,
+                    std::iter::empty(),
+                    Some(&dimension),
+                )?;
+            }
+            self.active
+                .as_ref()
+                .and_then(|sheet| sheet.dimensions.row(index))
+                .cloned()
+        };
+        let sheet_number = self.sheets.len() + 1;
+        let part = move || format!("xl/worksheets/sheet{sheet_number}.xml");
+        let style_allowance = if self.options.max_metadata_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            self.options
+                .max_metadata_bytes
+                .saturating_sub(self.catalog_bytes())
+                .saturating_sub(self.pending_link_metadata_bytes)
+        };
+        let styles = self
+            .styles
+            .as_mut()
+            .ok_or_else(|| state("Writer style catalog is released"))?;
+        let context = if self.canonical_styles {
+            StyleContext::Canonical(styles.catalog())
+        } else {
+            StyleContext::Registry {
+                registry: styles,
+                maximum: style_allowance,
+            }
+        };
+        let encoding = ValueEncoding {
+            metadata_counts: self.metadata_counts,
+            epoch: if self.options.date_1904 {
+                DateEpoch::Mac1904
+            } else {
+                DateEpoch::Windows1900
+            },
+            iso_dates: self.options.iso_dates,
+            non_finite: self.options.non_finite,
+            formula_attributes: self.options.formula_attributes,
+            date_styles: self.date_styles,
+            invalidate_caches: false,
+        };
+        let mut cells = crate::RowCells::start(
+            &mut self.row_buffer,
+            index,
+            dimension.as_ref(),
+            self.options.max_cell_bytes,
+            self.options.max_row_cells,
+            context,
+            encoding,
+        )
+        .map_err(|error| error.with_part(part()))?;
+        f(&mut cells).map_err(|error| error.with_part(part()))?;
+        let (cell_count, annotation_maxima) =
+            cells.finish().map_err(|error| error.with_part(part()))?;
+        self.commit_encoded_row(index, cell_count, annotation_maxima, part)
+    }
     /// Write a complete sparse row. Validate/encode before spooling so invalid
     /// rows and budget failures do not partly commit worksheet content.
     pub fn write_row(&mut self, row: &Row) -> Result<()> {
@@ -271,6 +371,39 @@ impl WorkbookWriter {
             },
         )
         .map_err(|error| error.with_part(part()))?;
+        let annotation_maxima = if self.metadata_counts.is_some() {
+            let mut maxima = (0usize, 0usize);
+            for cell in cells {
+                if let Some(annotations) = cell.value.annotations() {
+                    maxima.0 = maxima.0.max(
+                        annotations
+                            .cell_metadata
+                            .as_deref()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0),
+                    );
+                    maxima.1 = maxima.1.max(
+                        annotations
+                            .value_metadata
+                            .as_deref()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0),
+                    );
+                }
+            }
+            maxima
+        } else {
+            (0, 0)
+        };
+        self.commit_encoded_row(index, cell_count, annotation_maxima, part)
+    }
+    fn commit_encoded_row(
+        &mut self,
+        index: RowIndex,
+        cell_count: usize,
+        annotation_maxima: (usize, usize),
+        part: impl Fn() -> String,
+    ) -> Result<()> {
         if !self.active.as_ref().is_none_or(|s| s.columns_written) {
             self.flush_column_dimensions()?;
         }
@@ -345,26 +478,8 @@ impl WorkbookWriter {
         self.temporary_bytes += length;
         self.stats.peak_temp_bytes = self.stats.peak_temp_bytes.max(self.temporary_bytes);
         self.stats.rows += 1;
-        if self.metadata_counts.is_some() {
-            for cell in cells {
-                if let Some(annotations) = cell.value.annotations() {
-                    self.annotation_maxima.0 = self.annotation_maxima.0.max(
-                        annotations
-                            .cell_metadata
-                            .as_deref()
-                            .and_then(|value| value.parse().ok())
-                            .unwrap_or(0),
-                    );
-                    self.annotation_maxima.1 = self.annotation_maxima.1.max(
-                        annotations
-                            .value_metadata
-                            .as_deref()
-                            .and_then(|value| value.parse().ok())
-                            .unwrap_or(0),
-                    );
-                }
-            }
-        }
+        self.annotation_maxima.0 = self.annotation_maxima.0.max(annotation_maxima.0);
+        self.annotation_maxima.1 = self.annotation_maxima.1.max(annotation_maxima.1);
         self.stats.cells += cell_count as u64;
         Ok(())
     }

@@ -160,6 +160,7 @@ impl StyleContext<'_> {
 }
 
 pub(crate) use crabxl_core::TemporalStyleIds as DateStyleIds;
+#[derive(Clone, Copy)]
 pub(crate) struct ValueEncoding {
     pub(crate) epoch: crabxl_core::DateEpoch,
     pub(crate) iso_dates: bool,
@@ -1128,120 +1129,21 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
                 )?;
                 continue;
             }
-            let iso_dates = styles.iso_dates_for(cell, iso_dates);
-            let style = styles
-                .resolved_style(cell, date_styles)
-                .map_err(io::Error::other)?;
-            if omit_ref {
-                buffer.write_all(b"<c")?;
-            } else {
-                buffer.write_all(b"<c r=\"")?;
-                write_address(buffer, cell.address)?;
-                buffer.write_all(b"\"")?;
-            }
-            if style != 0 {
-                buffer.write_all(b" s=\"")?;
-                write_integer(buffer, i64::from(style))?;
-                buffer.write_all(b"\"")?;
-            }
-            if let Some(annotations) = cell.value.annotations() {
-                for (name, value) in [
-                    ("cm", &annotations.cell_metadata),
-                    ("vm", &annotations.value_metadata),
-                ] {
-                    if let Some(value) = value {
-                        write_attribute(buffer, name, value)?;
-                    }
-                }
-            }
-            let stored = cell.value.storage_value().map_err(io::Error::other)?;
-            let formula_string =
-                cell.value.storage_type() == Some(crabxl_core::CellStorageType::FormulaString);
-            let (literal, formula) = match stored.as_ref() {
-                CellValue::Formula(formula) => (
-                    formula.cached().filter(|_| !invalidate_caches),
-                    Some(formula),
-                ),
-                value => (Some(value), None),
-            };
-            match literal {
-                Some(CellValue::Text(_) | CellValue::RichText(_)) => {
-                    buffer.write_all(if formula.is_some() || formula_string {
-                        b" t=\"str\""
-                    } else {
-                        b" t=\"inlineStr\""
-                    })?
-                }
-                Some(CellValue::Boolean(_)) => buffer.write_all(b" t=\"b\"")?,
-                Some(CellValue::Error(_)) => buffer.write_all(b" t=\"e\"")?,
-                Some(CellValue::DateTime(value))
-                    if iso_dates && value.kind() != crabxl_core::DateKind::Duration =>
-                {
-                    buffer.write_all(b" t=\"d\"")?
-                }
-                _ => {}
-            }
-            buffer.write_all(b">")?;
-            if let Some(formula) = formula {
-                crate::formula_codec::write(buffer, formula, formula_attributes)?;
-            }
-            match literal {
-                None | Some(CellValue::Empty) => {}
-                Some(CellValue::Text(value)) if formula.is_none() && !formula_string => {
-                    if needs_xml_space_preserve(value.as_str()) {
-                        buffer.write_all(b"<is><t xml:space=\"preserve\">")?;
-                    } else {
-                        buffer.write_all(b"<is><t>")?;
-                    }
-                    crate::encode::write_xstring(buffer, value.as_str())?;
-                    buffer.write_all(b"</t></is>")?;
-                }
-                Some(CellValue::RichText(value)) if formula.is_none() => {
-                    crate::rich_text::write_container(buffer, value)?
-                }
-                Some(value) => {
-                    buffer.write_all(b"<v>")?;
-                    match value {
-                        CellValue::Integer(value) => write_integer(buffer, *value)?,
-                        CellValue::BigInteger(value) => {
-                            buffer.write_all(value.as_str().as_bytes())?
-                        }
-                        CellValue::Decimal(value) => buffer.write_all(value.as_str().as_bytes())?,
-                        CellValue::Number(value) if value.is_finite() => {
-                            write_float(buffer, *value)?
-                        }
-                        CellValue::Number(_) => {}
-                        CellValue::Boolean(value) => write!(buffer, "{}", u8::from(*value))?,
-                        CellValue::Text(value) => write_xstring(buffer, value.as_str())?,
-                        CellValue::Error(value) => write_text(buffer, value.as_str())?,
-                        CellValue::DateTime(value) => {
-                            if iso_dates && value.kind() != crabxl_core::DateKind::Duration {
-                                buffer.write_all(
-                                    value.to_iso8601().map_err(io::Error::other)?.as_bytes(),
-                                )?;
-                            } else {
-                                let serial = value.serial_in(epoch).map_err(io::Error::other)?;
-                                // Exact-mode float formatting is slow; whole serials print as integers.
-                                if serial.fract() == 0.0 && serial.abs() < 9_007_199_254_740_992.0 {
-                                    write_integer(buffer, serial as i64)?;
-                                } else if serial.fract() == 0.0 {
-                                    write!(buffer, "{serial:.0}")?;
-                                } else {
-                                    write_float(buffer, serial)?;
-                                }
-                            }
-                        }
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "Unknown cell value",
-                            ));
-                        }
-                    }
-                    buffer.write_all(b"</v>")?;
-                }
-            }
-            buffer.write_all(b"</c>")?;
+            write_complex_cell(
+                buffer,
+                cell,
+                omit_ref,
+                &styles,
+                ValueEncoding {
+                    metadata_counts,
+                    epoch,
+                    iso_dates,
+                    non_finite,
+                    formula_attributes,
+                    date_styles,
+                    invalidate_caches,
+                },
+            )?;
         }
         buffer.write_all(b"</row>")
     })();
@@ -1252,6 +1154,431 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             error,
         )
     })
+}
+
+fn write_complex_cell(
+    buffer: &mut RowBuffer,
+    cell: CellView<'_>,
+    omit_ref: bool,
+    styles: &StyleContext<'_>,
+    encoding: ValueEncoding,
+) -> io::Result<()> {
+    let ValueEncoding {
+        epoch,
+        iso_dates,
+        formula_attributes,
+        date_styles,
+        invalidate_caches,
+        ..
+    } = encoding;
+    let iso_dates = styles.iso_dates_for(cell, iso_dates);
+    let style = styles
+        .resolved_style(cell, date_styles)
+        .map_err(io::Error::other)?;
+    if omit_ref {
+        buffer.write_all(b"<c")?;
+    } else {
+        buffer.write_all(b"<c r=\"")?;
+        write_address(buffer, cell.address)?;
+        buffer.write_all(b"\"")?;
+    }
+    if style != 0 {
+        buffer.write_all(b" s=\"")?;
+        write_integer(buffer, i64::from(style))?;
+        buffer.write_all(b"\"")?;
+    }
+    if let Some(annotations) = cell.value.annotations() {
+        for (name, value) in [
+            ("cm", &annotations.cell_metadata),
+            ("vm", &annotations.value_metadata),
+        ] {
+            if let Some(value) = value {
+                write_attribute(buffer, name, value)?;
+            }
+        }
+    }
+    let stored = cell.value.storage_value().map_err(io::Error::other)?;
+    let formula_string =
+        cell.value.storage_type() == Some(crabxl_core::CellStorageType::FormulaString);
+    let (literal, formula) = match stored.as_ref() {
+        CellValue::Formula(formula) => (
+            formula.cached().filter(|_| !invalidate_caches),
+            Some(formula),
+        ),
+        value => (Some(value), None),
+    };
+    match literal {
+        Some(CellValue::Text(_) | CellValue::RichText(_)) => {
+            buffer.write_all(if formula.is_some() || formula_string {
+                b" t=\"str\""
+            } else {
+                b" t=\"inlineStr\""
+            })?
+        }
+        Some(CellValue::Boolean(_)) => buffer.write_all(b" t=\"b\"")?,
+        Some(CellValue::Error(_)) => buffer.write_all(b" t=\"e\"")?,
+        Some(CellValue::DateTime(value))
+            if iso_dates && value.kind() != crabxl_core::DateKind::Duration =>
+        {
+            buffer.write_all(b" t=\"d\"")?
+        }
+        _ => {}
+    }
+    buffer.write_all(b">")?;
+    if let Some(formula) = formula {
+        crate::formula_codec::write(buffer, formula, formula_attributes)?;
+    }
+    match literal {
+        None | Some(CellValue::Empty) => {}
+        Some(CellValue::Text(value)) if formula.is_none() && !formula_string => {
+            if needs_xml_space_preserve(value.as_str()) {
+                buffer.write_all(b"<is><t xml:space=\"preserve\">")?;
+            } else {
+                buffer.write_all(b"<is><t>")?;
+            }
+            crate::encode::write_xstring(buffer, value.as_str())?;
+            buffer.write_all(b"</t></is>")?;
+        }
+        Some(CellValue::RichText(value)) if formula.is_none() => {
+            crate::rich_text::write_container(buffer, value)?
+        }
+        Some(value) => {
+            buffer.write_all(b"<v>")?;
+            match value {
+                CellValue::Integer(value) => write_integer(buffer, *value)?,
+                CellValue::BigInteger(value) => buffer.write_all(value.as_str().as_bytes())?,
+                CellValue::Decimal(value) => buffer.write_all(value.as_str().as_bytes())?,
+                CellValue::Number(value) if value.is_finite() => write_float(buffer, *value)?,
+                CellValue::Number(_) => {}
+                CellValue::Boolean(value) => write!(buffer, "{}", u8::from(*value))?,
+                CellValue::Text(value) => write_xstring(buffer, value.as_str())?,
+                CellValue::Error(value) => write_text(buffer, value.as_str())?,
+                CellValue::DateTime(value) => {
+                    if iso_dates && value.kind() != crabxl_core::DateKind::Duration {
+                        buffer
+                            .write_all(value.to_iso8601().map_err(io::Error::other)?.as_bytes())?;
+                    } else {
+                        let serial = value.serial_in(epoch).map_err(io::Error::other)?;
+                        // Exact-mode float formatting is slow; whole serials print as integers.
+                        if serial.fract() == 0.0 && serial.abs() < 9_007_199_254_740_992.0 {
+                            write_integer(buffer, serial as i64)?;
+                        } else if serial.fract() == 0.0 {
+                            write!(buffer, "{serial:.0}")?;
+                        } else {
+                            write_float(buffer, serial)?;
+                        }
+                    }
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Unknown cell value",
+                    ));
+                }
+            }
+            buffer.write_all(b"</v>")?;
+        }
+    }
+    buffer.write_all(b"</c>")
+}
+
+/// Streaming cell emitter for [`crate::WorkbookWriter::write_row_with`].
+///
+/// Encodes cells directly into the active row's XML buffer in ascending column
+/// order without allocating intermediate [`Cell`](crabxl_core::Cell) or
+/// [`CellValue`](crabxl_core::CellValue) collections.
+pub struct RowCells<'a> {
+    buffer: &'a mut RowBuffer,
+    row_index: crabxl_core::RowIndex,
+    row_digits: [u8; 10],
+    row_digits_len: usize,
+    next_column: u32,
+    expected_column: u32,
+    count: usize,
+    maximum_cell: usize,
+    maximum_cells: usize,
+    styles: StyleContext<'a>,
+    style_count: usize,
+    registry_styles: bool,
+    encoding: ValueEncoding,
+    annotation_maxima: (usize, usize),
+}
+
+impl<'a> RowCells<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        buffer: &'a mut RowBuffer,
+        row_index: crabxl_core::RowIndex,
+        dimension: Option<&crabxl_core::RowDimension>,
+        maximum_cell: usize,
+        maximum_cells: usize,
+        styles: StyleContext<'a>,
+        encoding: ValueEncoding,
+    ) -> Result<Self> {
+        buffer.data.clear();
+        let mut row_buf = itoa::Buffer::new();
+        let formatted = row_buf.format(row_index.get() + 1).as_bytes();
+        let mut row_digits = [0u8; 10];
+        let row_digits_len = formatted.len();
+        row_digits[..row_digits_len].copy_from_slice(formatted);
+        if dimension.is_none()
+            && buffer.data.len() + 10 + row_digits_len <= buffer.maximum
+            && buffer.data.capacity() >= 10 + row_digits_len
+        {
+            buffer.data.extend_from_slice(b"<row r=\"");
+            buffer.data.extend_from_slice(&row_digits[..row_digits_len]);
+            buffer.data.extend_from_slice(b"\">");
+        } else {
+            (|| -> io::Result<()> {
+                buffer.write_all(b"<row r=\"")?;
+                buffer.write_all(&row_digits[..row_digits_len])?;
+                buffer.write_all(b"\"")?;
+                if let Some(dim) = dimension {
+                    crate::dimension_codec::write_row_attributes(buffer, dim)?;
+                }
+                buffer.write_all(b">")
+            })()
+            .map_err(encode_io_error)?;
+        }
+        let style_count = styles.len();
+        let registry_styles = matches!(styles, StyleContext::Registry { .. })
+            && match styles.number_format(0) {
+                None | Some("General" | "") => true,
+                Some(fmt) => crabxl_core::classify_number_format(fmt).is_none(),
+            };
+        Ok(Self {
+            buffer,
+            row_index,
+            row_digits,
+            row_digits_len,
+            next_column: 0,
+            expected_column: 0,
+            count: 0,
+            maximum_cell,
+            maximum_cells,
+            styles,
+            style_count,
+            registry_styles,
+            encoding,
+            annotation_maxima: (0, 0),
+        })
+    }
+
+    #[inline]
+    fn take_slot(&mut self) -> Result<(crabxl_core::CellAddress, bool)> {
+        self.count += 1;
+        if self.count > self.maximum_cells {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                "Writer row cell count limit exceeded",
+            ));
+        }
+        let column = self.next_column;
+        let col_index = crabxl_core::ColumnIndex::new(column)?;
+        self.next_column = column + 1;
+        let omit_ref = column == self.expected_column;
+        self.expected_column = column + 1;
+        Ok((
+            crabxl_core::CellAddress {
+                row: self.row_index,
+                column: col_index,
+            },
+            omit_ref,
+        ))
+    }
+
+    #[inline]
+    fn write_plain(&mut self, plain: Plain<'_>, style_id: u32) -> Result<()> {
+        let (address, omit_ref) = self.take_slot()?;
+        let row_digits = &self.row_digits[..self.row_digits_len];
+        plain.validate_and_write(
+            self.buffer,
+            address,
+            row_digits,
+            omit_ref,
+            style_id,
+            self.encoding.non_finite,
+            self.maximum_cell,
+            self.encoding.epoch,
+            self.encoding.date_styles,
+        )
+    }
+
+    /// Skip the current column without writing a cell element.
+    #[inline]
+    pub fn blank(&mut self) -> Result<()> {
+        let _ = crabxl_core::ColumnIndex::new(self.next_column)?;
+        self.next_column += 1;
+        Ok(())
+    }
+
+    /// Write an unstyled integer cell at the current column.
+    #[inline]
+    pub fn integer(&mut self, value: i64) -> Result<()> {
+        self.write_plain(Plain::Integer(value), 0)
+    }
+
+    /// Write an unstyled floating-point cell at the current column.
+    #[inline]
+    pub fn number(&mut self, value: f64) -> Result<()> {
+        self.write_plain(Plain::Number(value), 0)
+    }
+
+    /// Write an unstyled boolean cell at the current column.
+    #[inline]
+    pub fn boolean(&mut self, value: bool) -> Result<()> {
+        self.write_plain(Plain::Boolean(value), 0)
+    }
+
+    /// Write an unstyled inline-string cell at the current column.
+    #[inline]
+    pub fn text(&mut self, value: &str) -> Result<()> {
+        self.write_plain(Plain::Text(value), 0)
+    }
+
+    /// Write a date/time cell with the given registered style ID at the current column.
+    #[inline]
+    pub fn date(
+        &mut self,
+        date: &crabxl_core::ExcelDateTime,
+        style: crabxl_core::StyleId,
+    ) -> Result<()> {
+        let style_id = style.get();
+        if style_id as usize >= self.style_count {
+            let col = crabxl_core::ColumnIndex::new(self.next_column)?;
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Cell references an unregistered style",
+            )
+            .with_cell(crabxl_core::CellAddress {
+                row: self.row_index,
+                column: col,
+            }));
+        }
+        if !self.encoding.iso_dates && !date.requires_serial_encoding() {
+            if style_id == 0 && self.registry_styles {
+                return self.write_plain(Plain::Date(date), 0);
+            }
+            if style_id != 0
+                && (date.kind() == crabxl_core::DateKind::Duration
+                    || self
+                        .styles
+                        .number_format(style_id)
+                        .and_then(crabxl_core::classify_number_format)
+                        .is_some())
+            {
+                return self.write_plain(Plain::StyledDate(date), style_id);
+            }
+        }
+        self.value(&CellValue::DateTime(Box::new(*date)), style)
+    }
+
+    /// Write any [`CellValue`] with the given registered style ID at the current column.
+    pub fn value(&mut self, value: &CellValue, style: crabxl_core::StyleId) -> Result<()> {
+        let style_id = style.get();
+        if style_id as usize >= self.style_count {
+            let col = crabxl_core::ColumnIndex::new(self.next_column)?;
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Cell references an unregistered style",
+            )
+            .with_cell(crabxl_core::CellAddress {
+                row: self.row_index,
+                column: col,
+            }));
+        }
+        if let Some(plain) = Plain::of(
+            value,
+            style_id,
+            self.encoding.iso_dates,
+            self.registry_styles,
+            &self.styles,
+        ) {
+            return self.write_plain(plain, style_id);
+        }
+        let (address, omit_ref) = self.take_slot()?;
+        let cell = CellView {
+            address,
+            value,
+            style,
+        };
+        let iso_date = self.styles.iso_dates_for(cell, self.encoding.iso_dates)
+            && date_value(value).is_some_and(|date| date.kind() != crabxl_core::DateKind::Duration);
+        let validation_epoch = if iso_date {
+            date_value(value).map_or(self.encoding.epoch, |date| date.epoch())
+        } else {
+            self.encoding.epoch
+        };
+        validate_non_finite(value, self.encoding.non_finite)
+            .map_err(|error| error.with_cell(address))?;
+        validate_annotations(value, self.encoding.metadata_counts)
+            .map_err(|error| error.with_cell(address))?;
+        validate_value(value, self.maximum_cell, validation_epoch)
+            .map_err(|error| error.with_cell(address))?;
+        let stored = value
+            .storage_value()
+            .map_err(|error| error.with_cell(address))?;
+        if value.storage_type().is_some() {
+            validate_value(&stored, self.maximum_cell, validation_epoch)
+                .map_err(|error| error.with_cell(address))?;
+        }
+        if iso_date
+            && let Some(date) = date_value(value)
+            && date.kind() != crabxl_core::DateKind::Duration
+        {
+            validate_text(&date.to_iso8601()?, self.maximum_cell)
+                .map_err(|error| error.with_cell(address))?;
+        }
+        if let CellValue::RichText(rich) = stored.as_ref()
+            && rich
+                .phonetic_properties
+                .as_ref()
+                .is_some_and(|p| p.font_id as usize >= self.styles.fonts())
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Phonetic font is not registered in the writer catalog",
+            )
+            .with_cell(address));
+        }
+        if let Some(date) = date_value(value) {
+            self.styles
+                .prepare_date_format(style_id, date)
+                .map_err(|error| error.with_cell(address))?;
+        }
+        write_complex_cell(self.buffer, cell, omit_ref, &self.styles, self.encoding)
+            .map_err(encode_io_error)?;
+        if self.encoding.metadata_counts.is_some()
+            && let Some(annotations) = value.annotations()
+        {
+            self.annotation_maxima.0 = self.annotation_maxima.0.max(
+                annotations
+                    .cell_metadata
+                    .as_deref()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            );
+            self.annotation_maxima.1 = self.annotation_maxima.1.max(
+                annotations
+                    .value_metadata
+                    .as_deref()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<(usize, (usize, usize))> {
+        if self.buffer.data.len() + 6 <= self.buffer.maximum
+            && self.buffer.data.capacity() - self.buffer.data.len() >= 6
+        {
+            self.buffer.data.extend_from_slice(b"</row>");
+        } else {
+            self.buffer.write_all(b"</row>").map_err(encode_io_error)?;
+        }
+        Ok((self.count, self.annotation_maxima))
+    }
 }
 fn date_value(value: &CellValue) -> Option<&crabxl_core::ExcelDateTime> {
     value.temporal_value()
