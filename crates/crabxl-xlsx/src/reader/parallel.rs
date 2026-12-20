@@ -546,6 +546,27 @@ mod tests {
     }
 
     #[test]
+    fn in_memory_worker_values_keep_shared_string_indices() {
+        for table in [
+            StringTable::Plain(Arc::new(vec![None, Some("same".into())])),
+            StringTable::Shared(Arc::new(vec![None, Some(Arc::from("same"))])),
+            StringTable::Entries(Arc::new(vec![
+                crate::strings::Entry::Unsupported,
+                crate::strings::Entry::Text("same".into()),
+            ])),
+        ] {
+            let mut context = context(false);
+            *context.strings.get_mut().unwrap() = Some(table);
+            let rows = parse_block(br#"<row r="1"><c t="s"><v>1</v></c></row>"#, &context).unwrap();
+            assert!(rows[0].unresolved.is_empty());
+            let CellValue::Text(text) = &rows[0].cells[0].value else {
+                panic!("expected plain shared text");
+            };
+            assert_eq!(text.shared_string_index(), Some(1));
+        }
+    }
+
+    #[test]
     fn plain_rows_parse_and_anything_else_falls_back() {
         let plain = r#"<row r="1" spans="1:2" x14ac:dyDescent="0.3"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>1.5</v></c></row>
             <row r="3"/><row r='4'><c r="C4" s="1"><v>2</v></c></row>"#;

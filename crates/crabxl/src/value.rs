@@ -210,6 +210,13 @@ impl Text {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+    /// The zero-based source workbook shared-string index, if this text came
+    /// from its shared-string table. Also available on plain formula cache text.
+    ///
+    /// Compare indices only within the same source workbook and text projection.
+    pub fn shared_string_index(&self) -> Option<u64> {
+        self.0.shared_string_index()
+    }
 }
 impl fmt::Display for Text {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

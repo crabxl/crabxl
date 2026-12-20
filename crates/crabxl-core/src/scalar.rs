@@ -11,12 +11,14 @@ enum TextStorage {
 #[derive(Clone, Debug)]
 pub struct CellText {
     value: TextStorage,
+    shared_string_index: u64,
 }
 impl CellText {
     /// Own a string without trimming meaningful whitespace.
     pub fn new(value: impl Into<Box<str>>) -> Self {
         Self {
             value: TextStorage::Owned(value.into()),
+            shared_string_index: u64::MAX,
         }
     }
     /// Borrow the original text.
@@ -31,7 +33,22 @@ impl CellText {
     pub fn from_shared(value: Arc<str>) -> Self {
         Self {
             value: TextStorage::Shared(value),
+            shared_string_index: u64::MAX,
         }
+    }
+    /// The zero-based index in the source workbook's shared-string table, if known.
+    ///
+    /// This is read provenance, not part of text equality. Compare indices only
+    /// within the same source workbook and text projection.
+    pub fn shared_string_index(&self) -> Option<u64> {
+        (self.shared_string_index != u64::MAX).then_some(self.shared_string_index)
+    }
+    /// Record the source workbook's shared-string index.
+    ///
+    /// The caller must supply the index of this text in the source table.
+    /// `u64::MAX` is not a valid index and clears the provenance.
+    pub fn set_shared_string_index(&mut self, index: u64) {
+        self.shared_string_index = index;
     }
     /// Transfer directly owned text without cloning; shared text is copied into
     /// a detached box because other source/model handles may retain its payload.

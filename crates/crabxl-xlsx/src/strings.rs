@@ -534,6 +534,11 @@ impl SharedStrings {
         Ok(())
     }
     pub(crate) fn get(&mut self, id: u64, preserve: bool) -> Result<CellValue> {
+        self.get_value(id, preserve)
+            .map(|value| with_index(value, id))
+    }
+
+    fn get_value(&mut self, id: u64, preserve: bool) -> Result<CellValue> {
         if id >= self.stats.entries {
             return Err(invalid("Shared-string ID is outside the actual table"));
         }
@@ -828,13 +833,21 @@ impl StringTable {
     /// The value of entry `id`, as `SharedStrings::get` returns it, or None
     /// when that would be an error.
     pub(crate) fn get(&self, id: u64, preserve: bool) -> Option<CellValue> {
-        let id = usize::try_from(id).ok()?;
-        match self {
-            Self::Entries(table) => table.get(id)?.value(preserve).ok(),
-            Self::Plain(table) => table.get(id)?.as_deref().map(CellValue::text),
-            Self::Shared(table) => table.get(id)?.clone().map(CellValue::shared_text),
-        }
+        let position = usize::try_from(id).ok()?;
+        let value = match self {
+            Self::Entries(table) => table.get(position)?.value(preserve).ok(),
+            Self::Plain(table) => table.get(position)?.as_deref().map(CellValue::text),
+            Self::Shared(table) => table.get(position)?.clone().map(CellValue::shared_text),
+        }?;
+        Some(with_index(value, id))
     }
+}
+
+fn with_index(mut value: CellValue, id: u64) -> CellValue {
+    if let CellValue::Text(text) = &mut value {
+        text.set_shared_string_index(id);
+    }
+    value
 }
 
 fn parse_entry<B: BufRead>(

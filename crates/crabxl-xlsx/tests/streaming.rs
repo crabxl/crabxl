@@ -1397,16 +1397,12 @@ fn shared_text_modes_preserve_ids_entities_whitespace_and_owned_lifetimes() {
                 },
             )
             .unwrap();
-            assert_eq!(
-                book.rows("A & B")
-                    .unwrap()
-                    .next_row()
-                    .unwrap()
-                    .unwrap()
-                    .cells[0]
-                    .value,
-                CellValue::text(expected),
-            );
+            let row = book.rows("A & B").unwrap().next_row().unwrap().unwrap();
+            assert_eq!(row.cells[0].value, CellValue::text(expected));
+            let CellValue::Text(text) = &row.cells[0].value else {
+                panic!("expected plain shared text");
+            };
+            assert_eq!(text.shared_string_index(), Some(0));
         }
     }
     for storage in [
@@ -1440,6 +1436,12 @@ fn shared_text_modes_preserve_ids_entities_whitespace_and_owned_lifetimes() {
             CellValue::text("  a & b 🦀  ")
         );
         assert_eq!(batch.rows[0].cells[2].value, CellValue::text(""));
+        for (cell, index) in batch.rows[0].cells.iter().zip([2, 0, 1, 2]) {
+            let CellValue::Text(text) = &cell.value else {
+                panic!("expected plain shared text");
+            };
+            assert_eq!(text.shared_string_index(), Some(index));
+        }
         let again = book.rows("A & B").unwrap().next_row().unwrap().unwrap();
         assert_eq!(again, batch.rows[0]);
         drop(book);
@@ -1473,6 +1475,12 @@ fn adaptive_shared_text_spills_payload_and_index_without_losing_ids() {
     let row = book.rows("A & B").unwrap().next_row().unwrap().unwrap();
     assert_eq!(row.cells[0].value, CellValue::text(text.as_str()));
     assert_eq!(row.cells[1].value, row.cells[0].value);
+    for (cell, index) in row.cells.iter().zip([9, 0]) {
+        let CellValue::Text(text) = &cell.value else {
+            panic!("expected plain shared text");
+        };
+        assert_eq!(text.shared_string_index(), Some(index));
+    }
     let stats = book.shared_string_stats().unwrap();
     assert!(stats.disk_backed);
     assert_eq!(stats.temp_bytes, 400_000 + 10 * 16);
@@ -1483,6 +1491,47 @@ fn adaptive_shared_text_spills_payload_and_index_without_losing_ids() {
     });
     assert!(matches!(book.rows("A & B"),Err(e) if e.kind()==ErrorKind::MemoryBudgetExceeded));
     assert!(book.shared_string_stats().is_none());
+}
+
+#[test]
+fn shared_string_index_survives_projection_and_formula_caches() {
+    let bytes = with_strings(
+        r#"<row><c t="s"><v>0</v></c><c t="s"><f>"same"</f><v>1</v></c><c t="inlineStr"><is><t>same</t></is></c><c t="s"><v>1</v></c></row>"#,
+        "<si><t>same</t></si><si><t>same</t></si>",
+    );
+    let mut book = WorkbookReader::new(Cursor::new(bytes)).unwrap();
+    for data_only in [false, true] {
+        let row = book
+            .rows_with_options(
+                "A & B",
+                ReadOptions {
+                    columns: Some(ColumnIndex::new(1).unwrap()..=ColumnIndex::new(3).unwrap()),
+                    data_only,
+                    ..ReadOptions::default()
+                },
+            )
+            .unwrap()
+            .next_row()
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.cells.len(), 3);
+        assert_eq!(row.cells[0].address.column.get(), 1);
+        assert_eq!(
+            matches!(row.cells[0].value, CellValue::Formula(_)),
+            !data_only
+        );
+        for (cell, expected) in row.cells.iter().zip([Some(1), None, Some(1)]) {
+            let value = match &cell.value {
+                CellValue::Formula(formula) => formula.cached().unwrap(),
+                value => value,
+            };
+            let CellValue::Text(text) = value else {
+                panic!("expected plain text");
+            };
+            assert_eq!(text.as_str(), "same");
+            assert_eq!(text.shared_string_index(), expected);
+        }
+    }
 }
 
 #[test]
