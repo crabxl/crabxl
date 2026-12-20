@@ -9,6 +9,7 @@ use crate::strings::CompactMode;
 enum TextMode {
     Owned,
     Shared,
+    LegacyShared,
     Reusable,
 }
 
@@ -173,6 +174,30 @@ impl<R: Read + Seek> WorkbookReader<R> {
         self.rows_with_text_mode(name, options, allowance, catalog, retained, mode)
     }
 
+    pub(crate) fn compact_strings_crowd_out(&self, estimate: usize, allowance: usize) -> bool {
+        estimate <= allowance.saturating_sub(self.catalog_memory_bytes())
+            && estimate > allowance.saturating_sub(self.policy_catalog_bytes())
+            && self
+                .shared_strings
+                .as_ref()
+                .is_some_and(|strings| strings.compact_mode().is_some())
+    }
+
+    pub(crate) fn rows_for_policy_sample(
+        &mut self,
+        name: &str,
+        options: ReadOptions,
+        allowance: usize,
+        compact: bool,
+    ) -> Result<Rows<'_, R>> {
+        let mode = if compact {
+            TextMode::Shared
+        } else {
+            TextMode::LegacyShared
+        };
+        self.rows_with_text_mode(name, options, Some(allowance), None, 0, mode)
+    }
+
     fn rows_with_text_mode<'a>(
         &'a mut self,
         name: &str,
@@ -189,7 +214,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
         ) && self.shared_string_options.storage != crate::SharedStringStorage::Disk
         {
             match mode {
-                TextMode::Owned => None,
+                TextMode::Owned | TextMode::LegacyShared => None,
                 TextMode::Shared => Some(CompactMode::Loaded),
                 TextMode::Reusable => Some(CompactMode::Streaming),
             }

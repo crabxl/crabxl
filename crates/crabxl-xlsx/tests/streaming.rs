@@ -3107,6 +3107,50 @@ fn aggregate_repeated_access_can_retain_rows_after_lending_string_table_memory()
 }
 
 #[test]
+fn aggregate_repeated_access_uses_legacy_strings_when_compact_crowds_out_rows() {
+    let payload = "X".repeat(1000);
+    let strings = format!("<si><t>{payload}</t></si>").repeat(100);
+    let content = (1..=20)
+        .map(|row| format!("<row r=\"{row}\"><c r=\"A{row}\" t=\"s\"><v>0</v></c></row>"))
+        .collect::<String>();
+    let bytes = with_strings(&content, &strings);
+    let working =
+        crabxl_xlsx::memory_allowance(MemoryPolicy::Budget(usize::MAX), ResourceLimits::default())
+            .unwrap()
+            .working_reserve_bytes;
+    for memory_policy in [MemoryPolicy::Budget(usize::MAX), MemoryPolicy::default()] {
+        let mut book = WorkbookReader::new(Cursor::new(&bytes)).unwrap();
+        book.set_shared_string_options(crabxl_xlsx::SharedStringOptions {
+            memory_policy,
+            max_temp_bytes: 0,
+            ..Default::default()
+        });
+        let maximum = book.catalog_memory_bytes() + 250_000;
+        let output = book
+            .read_with_policy(
+                "A & B",
+                AccessPattern::RepeatedAccess,
+                MemoryPolicy::Budget(working + maximum),
+            )
+            .unwrap();
+        let ReadData::Materialized(ref sheet) = output.data else {
+            panic!("Expected owned rows");
+        };
+        assert_eq!(sheet.rows.len(), 20);
+        for row in &sheet.rows {
+            let CellValue::Text(value) = &row.cells[0].value else {
+                panic!("Expected shared text");
+            };
+            assert_eq!(value.as_str(), payload);
+            assert_eq!(value.shared_string_index(), Some(0));
+        }
+        assert!(sheet.memory_bytes() + output.decision.catalog_bytes <= maximum);
+        drop(output);
+        assert!(!book.shared_string_stats().unwrap().disk_backed);
+    }
+}
+
+#[test]
 fn aggregate_batches_lend_cache_space_and_release_library_retention_on_delivery() {
     let payload = "X".repeat(1000);
     let strings = (0..100)

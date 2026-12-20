@@ -57,7 +57,10 @@ impl<R: Read + Seek> WorkbookReader<R> {
         let mut decision = memory_decision(policy, self.limits)?;
         let retained_allowance = decision.retained_data_bytes;
         if access == AccessPattern::RepeatedAccess {
-            let estimate = self.estimate_sheet(name, &options, retained_allowance)?;
+            let mut estimate = self.estimate_sheet(name, &options, retained_allowance, true)?;
+            if self.compact_strings_crowd_out(estimate, retained_allowance) {
+                estimate = self.estimate_sheet(name, &options, retained_allowance, false)?;
+            }
             self.rebalance_strings_for_retained(estimate, retained_allowance)?;
             decision.catalog_bytes = self.policy_catalog_bytes();
             decision.cache_bytes = self.shared_cache_bytes();
@@ -120,6 +123,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
         name: &str,
         options: &crabxl_core::ReadOptions,
         allowance: usize,
+        compact: bool,
     ) -> Result<usize> {
         let part = self
             .sheets()
@@ -138,14 +142,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
             .size();
         // Sampling prepares the same ownership strategy as materialization so
         // rebalancing its string table remains valid during the retained read.
-        let mut rows = self.rows_with_catalog_allowance(
-            name,
-            options.clone(),
-            Some(allowance),
-            None,
-            0,
-            true,
-        )?;
+        let mut rows = self.rows_for_policy_sample(name, options.clone(), allowance, compact)?;
         let start = rows.bytes_consumed();
         let mut weight = 0u128;
         for _ in 0..128 {
