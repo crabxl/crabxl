@@ -5,6 +5,12 @@
 //! Streams operations.
 use super::*;
 
+enum TextMode {
+    Owned,
+    Shared,
+    Reusable,
+}
+
 impl<R: Read + Seek> WorkbookReader<R> {
     /// Explicitly load an entire sparse numeric worksheet into owned memory.
     ///
@@ -138,7 +144,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
             return self.rows_with_options(name, options);
         }
         Ok(self
-            .rows_with_catalog_allowance(name, options, None, None, 0, true)?
+            .rows_with_text_mode(name, options, None, None, 0, TextMode::Reusable)?
             .with_text_box_reuse())
     }
     pub(crate) fn rows_with_allowance(
@@ -158,6 +164,24 @@ impl<R: Read + Seek> WorkbookReader<R> {
         retained: usize,
         share_values: bool,
     ) -> Result<Rows<'a, R>> {
+        let mode = if share_values {
+            TextMode::Shared
+        } else {
+            TextMode::Owned
+        };
+        self.rows_with_text_mode(name, options, allowance, catalog, retained, mode)
+    }
+
+    fn rows_with_text_mode<'a>(
+        &'a mut self,
+        name: &str,
+        options: ReadOptions,
+        allowance: Option<usize>,
+        catalog: Option<&'a crabxl_core::StyleCatalog>,
+        retained: usize,
+        mode: TextMode,
+    ) -> Result<Rows<'a, R>> {
+        let share_values = !matches!(mode, TextMode::Owned);
         if self.styles_transferred && self.imported_styles.is_some() && catalog.is_none() {
             return Err(invalid(
                 "Loaded row decoding requires its canonical bank styles",
@@ -228,13 +252,6 @@ impl<R: Read + Seek> WorkbookReader<R> {
         if self.shared_strings.is_none()
             && let Some(string_part) = &self.shared_string_part
         {
-            let file = self.archive.by_name(string_part).map_err(|e| {
-                Error::caused_by(ErrorKind::Archive, "Cannot open shared-string part", e)
-                    .with_part(string_part)
-            })?;
-            if file.size() > self.limits.max_part_bytes {
-                return Err(limit("Shared-string part size limit exceeded").with_part(string_part));
-            }
             let mut string_options = self.shared_string_options.clone();
             if let Some(pool) = &pool {
                 let details = crate::memory_allowance(string_options.memory_policy, self.limits)?;
@@ -246,14 +263,39 @@ impl<R: Read + Seek> WorkbookReader<R> {
                         .ok_or_else(|| invalid("Aggregate shared-string allowance overflows"))?,
                 );
             }
-            let strings = SharedStrings::parse(
-                BufReader::with_capacity(self.limits.input_buffer_bytes, file),
-                string_part.clone(),
-                self.limits,
-                &string_options,
-                options.rich_text,
-                share_values,
-            )?;
+            let mut parse = |share_values| {
+                let file = self.archive.by_name(string_part).map_err(|e| {
+                    Error::caused_by(ErrorKind::Archive, "Cannot open shared-string part", e)
+                        .with_part(string_part)
+                })?;
+                if file.size() > self.limits.max_part_bytes {
+                    return Err(
+                        limit("Shared-string part size limit exceeded").with_part(string_part)
+                    );
+                }
+                SharedStrings::parse(
+                    BufReader::with_capacity(self.limits.input_buffer_bytes, file),
+                    string_part.clone(),
+                    self.limits,
+                    &string_options,
+                    options.rich_text,
+                    share_values,
+                )
+            };
+            let strings = match parse(share_values) {
+                Err(error)
+                    if matches!(mode, TextMode::Reusable)
+                        && matches!(
+                            error.kind(),
+                            ErrorKind::MemoryBudgetExceeded
+                                | ErrorKind::LimitExceeded
+                                | ErrorKind::Io
+                        ) =>
+                {
+                    parse(false)?
+                }
+                result => result?,
+            };
             self.shared_strings = Some(strings);
         }
         if let (Some(pool), Some(strings)) = (&pool, &mut self.shared_strings) {

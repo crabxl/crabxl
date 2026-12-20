@@ -1514,6 +1514,49 @@ fn reusable_text_boxes_replace_the_payload_without_copying_other_rows() {
 }
 
 #[test]
+fn reusable_text_falls_back_when_only_owned_strings_fit() {
+    use crabxl_xlsx::{SharedStringOptions, SharedStringStorage, memory_allowance};
+
+    let bytes = with_strings(
+        r#"<row><c t="s"><v>0</v></c></row>"#,
+        &"<si><t>x</t></si>".repeat(16),
+    );
+    let limits = ResourceLimits::default();
+    let reserve = memory_allowance(MemoryPolicy::Budget(4 * 1024 * 1024), limits)
+        .unwrap()
+        .working_reserve_bytes;
+    let owned_bytes = 16 * (size_of::<Option<Box<str>>>() + 1);
+    for storage in [SharedStringStorage::Memory, SharedStringStorage::Auto] {
+        let options = SharedStringOptions {
+            storage,
+            memory_policy: MemoryPolicy::Budget(reserve + owned_bytes),
+            max_temp_bytes: 0,
+            ..Default::default()
+        };
+        let mut owned = WorkbookReader::with_limits(Cursor::new(&bytes), limits).unwrap();
+        owned.set_shared_string_options(options.clone());
+        let expected = owned.rows("A & B").unwrap().next_row().unwrap().unwrap();
+        assert_eq!(
+            owned.shared_string_stats().unwrap().managed_bytes,
+            owned_bytes
+        );
+
+        let mut book = WorkbookReader::with_limits(Cursor::new(&bytes), limits).unwrap();
+        book.set_shared_string_options(options);
+        let mut rows = book
+            .rows_with_reusable_text("A & B", ReadOptions::default())
+            .unwrap();
+        assert!(!rows.reuses_text_boxes());
+        let actual = rows.next_row().unwrap().unwrap();
+        assert_eq!(actual, expected);
+        let CellValue::Text(text) = &actual.cells[0].value else {
+            panic!("expected shared text");
+        };
+        assert_eq!(text.shared_string_index(), Some(0));
+    }
+}
+
+#[test]
 fn adaptive_shared_text_spills_payload_and_index_without_losing_ids() {
     use crabxl_xlsx::{SharedStringOptions, SharedStringStorage};
     let text = "z".repeat(40_000);

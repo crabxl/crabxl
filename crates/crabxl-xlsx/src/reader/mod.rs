@@ -148,7 +148,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         if self
             .shared_strings
             .as_ref()
-            .is_some_and(|strings| strings.table().is_some())
+            .is_some_and(|strings| strings.shares_values() && strings.table().is_some())
         {
             self.text_boxes = Some(Vec::new());
         }
