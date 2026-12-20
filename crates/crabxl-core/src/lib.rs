@@ -53,7 +53,7 @@ pub use sheet_selection::{ActiveViewSelection, normalize_active_view, resolve_sh
 
 mod references;
 mod style_builders;
-pub use references::{Axis, RangeUpdate, StructuralEdit};
+pub use references::{Axis, RangeUpdate, SheetEdit, StructuralEdit};
 mod translate;
 pub use translate::{formula_position, translate_axis, translate_expression};
 mod tokenizer;

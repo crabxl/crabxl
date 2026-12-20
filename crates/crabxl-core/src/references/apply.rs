@@ -427,6 +427,260 @@ fn reads_sheet(element: &XmlElement, sheet: &str) -> bool {
     })
 }
 
+fn rename_worksheet_source(element: &mut XmlElement, old_name: &str, new_name: &str) -> bool {
+    let mut changed = false;
+    if element.local_name() == "worksheetSource" {
+        for (name, value) in &mut element.attributes {
+            if name.as_ref() == "sheet" && value.eq_ignore_ascii_case(old_name) {
+                *value = new_name.into();
+                changed = true;
+            }
+        }
+    }
+    for child in &mut element.children {
+        if let XmlContent::Element(child) = child {
+            changed |= rename_worksheet_source(child, old_name, new_name);
+        }
+    }
+    changed
+}
+
+impl super::SheetEdit {
+    /// Update a cell's formula when a sheet is renamed or deleted.
+    pub fn update_value(&self, value: &CellValue) -> Result<Option<CellValue>> {
+        match value {
+            CellValue::Formula(formula) => {
+                let Some(text) = self.update_formula(formula.expression())? else {
+                    return Ok(None);
+                };
+                let updated = match formula.formula_type() {
+                    FormulaType::Normal | FormulaType::Shared { .. } => {
+                        Formula::new(text, formula.cached().cloned())?
+                    }
+                    FormulaType::Array => Formula::with_metadata(
+                        text,
+                        formula.cached().cloned(),
+                        formula.metadata().cloned().unwrap_or_default(),
+                    )?,
+                    _ => {
+                        return Err(unsupported(format!(
+                            "Cannot update data-table formula {}",
+                            formula.expression()
+                        )));
+                    }
+                };
+                Ok(Some(CellValue::Formula(Box::new(updated))))
+            }
+            CellValue::Annotated(annotated) => {
+                let Some(inner) = self.update_value(&annotated.value)? else {
+                    return Ok(None);
+                };
+                let mut annotated = annotated.clone();
+                annotated.value = inner;
+                Ok(Some(CellValue::Annotated(annotated)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Update conditional formatting and data validation formulas on a sheet.
+    pub fn update_sheet_features(&self, features: &SheetFeatures) -> Result<Option<SheetFeatures>> {
+        if matches!(self, Self::Move { .. }) {
+            return Ok(None);
+        }
+        let mut updated = features.clone();
+        let mut changed = false;
+        for cf in &mut updated.conditional_formats {
+            for rule in &mut cf.rules {
+                for formula in &mut rule.formulas {
+                    if let Some(text) = self.update_formula(formula)? {
+                        *formula = text.into();
+                        changed = true;
+                    }
+                }
+                if let Some(scale) = &mut rule.color_scale {
+                    for vo in &mut scale.cfvos {
+                        if vo.value_type == Some(crate::features::CfValueType::Formula)
+                            && let Some(value) = &mut vo.value
+                            && let Some(text) = self.update_formula(value)?
+                        {
+                            *value = text.into();
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(bar) = &mut rule.data_bar {
+                    for vo in &mut bar.cfvos {
+                        if vo.value_type == Some(crate::features::CfValueType::Formula)
+                            && let Some(value) = &mut vo.value
+                            && let Some(text) = self.update_formula(value)?
+                        {
+                            *value = text.into();
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(icons) = &mut rule.icon_set {
+                    for vo in &mut icons.cfvos {
+                        if vo.value_type == Some(crate::features::CfValueType::Formula)
+                            && let Some(value) = &mut vo.value
+                            && let Some(text) = self.update_formula(value)?
+                        {
+                            *value = text.into();
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for validation in &mut updated.data_validations.validations {
+            if let Some(formula) = &mut validation.formula1
+                && let Some(text) = self.update_formula(formula)?
+            {
+                *formula = text.into();
+                changed = true;
+            }
+            if let Some(formula) = &mut validation.formula2
+                && let Some(text) = self.update_formula(formula)?
+            {
+                *formula = text.into();
+                changed = true;
+            }
+        }
+        Ok(changed.then_some(updated))
+    }
+
+    /// Update the series and label formulas (`c:f`) of a chart part.
+    pub fn update_chart(&self, space: &XmlElement) -> Result<Option<XmlElement>> {
+        if matches!(self, Self::Move { .. }) {
+            return Ok(None);
+        }
+        let mut updated = space.clone();
+        let changed = self.update_chart_element(&mut updated)?;
+        Ok(changed.then_some(updated))
+    }
+
+    fn update_chart_element(&self, element: &mut XmlElement) -> Result<bool> {
+        if element.local_name() == "extLst" {
+            return Ok(false);
+        }
+        let mut changed = false;
+        if element.local_name() == "f"
+            && !element.children.is_empty()
+            && element
+                .children
+                .iter()
+                .all(|child| matches!(child, XmlContent::Text(_)))
+        {
+            let mut combined = String::new();
+            for child in &element.children {
+                if let XmlContent::Text(part) = child {
+                    combined.push_str(part);
+                }
+            }
+            if let Some(updated) = self.update_formula(&combined)? {
+                element.children = vec![XmlContent::Text(updated.into())];
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        for child in &mut element.children {
+            if let XmlContent::Element(child) = child {
+                changed |= self.update_chart_element(child)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Update a pivot table's cache source when its source sheet is renamed, or
+    /// reject deleting a sheet that is still referenced by a pivot cache on another sheet.
+    pub fn update_pivot(
+        &self,
+        pivot: &crate::features::PivotTable,
+        host: &str,
+    ) -> Result<Option<crate::features::PivotTable>> {
+        match self {
+            Self::Rename { old_name, new_name } => {
+                if !reads_sheet(&pivot.cache.definition, old_name) {
+                    return Ok(None);
+                }
+                let mut updated = pivot.clone();
+                let cache = std::sync::Arc::make_mut(&mut updated.cache);
+                if rename_worksheet_source(&mut cache.definition, old_name, new_name) {
+                    Ok(Some(updated))
+                } else {
+                    Ok(None)
+                }
+            }
+            Self::Delete { name, .. } => {
+                if reads_sheet(&pivot.cache.definition, name) {
+                    return Err(unsupported(format!(
+                        "Cannot remove sheet '{name}', the source of a pivot table on sheet '{host}'"
+                    )));
+                }
+                Ok(None)
+            }
+            Self::Move { .. } => Ok(None),
+        }
+    }
+
+    /// Update workbook defined names for sheet rename, delete, or reorder.
+    pub fn update_defined_names(&self, names: &[DefinedName]) -> Result<Option<Vec<DefinedName>>> {
+        let mut updated = Vec::with_capacity(names.len());
+        let mut changed = false;
+        for name in names {
+            match self {
+                Self::Rename { .. } => {
+                    let mut entry = name.clone();
+                    if let Some(text) = self.update_formula(&entry.value)? {
+                        entry.value = text.into();
+                        changed = true;
+                    }
+                    updated.push(entry);
+                }
+                Self::Delete { index, .. } => {
+                    if name.local_sheet_id == Some(*index) {
+                        changed = true;
+                        continue;
+                    }
+                    let mut entry = name.clone();
+                    if let Some(local) = entry.local_sheet_id
+                        && local > *index
+                    {
+                        entry.local_sheet_id = Some(local - 1);
+                        changed = true;
+                    }
+                    if let Some(text) = self.update_formula(&entry.value)? {
+                        entry.value = text.into();
+                        changed = true;
+                    }
+                    updated.push(entry);
+                }
+                Self::Move { from, to } => {
+                    let mut entry = name.clone();
+                    if let Some(local) = entry.local_sheet_id {
+                        let mapped = if local == *from {
+                            *to
+                        } else if *from < *to && local > *from && local <= *to {
+                            local - 1
+                        } else if *to < *from && local >= *to && local < *from {
+                            local + 1
+                        } else {
+                            local
+                        };
+                        if mapped != local {
+                            entry.local_sheet_id = Some(mapped);
+                            changed = true;
+                        }
+                    }
+                    updated.push(entry);
+                }
+            }
+        }
+        Ok(changed.then_some(updated))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

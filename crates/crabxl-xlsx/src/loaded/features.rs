@@ -462,17 +462,51 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         copy.rename_for_copy(&mut taken);
         Ok(copy)
     }
-    fn ensure_workbook_features(&mut self) -> Result<()> {
+    fn source_sheet_positions(&self) -> (Vec<Option<u32>>, bool) {
+        let source_count = self.editor.book.sheets().len();
+        let mut position = vec![None; source_count];
+        for (index, (id, _)) in self.bank.sheets().enumerate() {
+            if let Some(original) = self
+                .sheets
+                .iter()
+                .find(|sheet| sheet.id == id)
+                .and_then(|sheet| sheet.original)
+                && let Some(slot) = position.get_mut(original)
+            {
+                *slot = Some(index as u32);
+            }
+        }
+        let identity = position
+            .iter()
+            .enumerate()
+            .all(|(index, slot)| *slot == Some(index as u32));
+        (position, identity)
+    }
+    pub(super) fn ensure_workbook_features(&mut self) -> Result<()> {
         if self.workbook_features.is_none() {
             let source = self.editor.book.workbook_features()?;
+            let (position, identity) = self.source_sheet_positions();
+            let mut current = source.clone();
+            if !identity {
+                current.defined_names = current
+                    .defined_names
+                    .into_iter()
+                    .filter_map(|mut name| match name.local_sheet_id {
+                        Some(old) => position.get(old as usize).copied().flatten().map(|new| {
+                            name.local_sheet_id = Some(new);
+                            name
+                        }),
+                        None => Some(name),
+                    })
+                    .collect();
+            }
             self.reserve_feature_replacement(
                 0,
-                size_of::<FeatureState<WorkbookFeatures>>() + source.heap_bytes().saturating_mul(2),
+                size_of::<FeatureState<WorkbookFeatures>>()
+                    + source.heap_bytes()
+                    + current.heap_bytes(),
             )?;
-            self.workbook_features = Some(Box::new(FeatureState {
-                current: source.clone(),
-                source,
-            }));
+            self.workbook_features = Some(Box::new(FeatureState { current, source }));
         }
         Ok(())
     }
@@ -705,51 +739,15 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
     /// Keep `localSheetId` of defined names on the same sheets after sheets
     /// were created, removed or moved. Names of removed sheets are dropped.
     fn save_workbook_features(&mut self) -> Result<()> {
-        let source_count = self.editor.book.sheets().len();
-        let mut position = vec![None; source_count];
-        for (index, (id, _)) in self.bank.sheets().enumerate() {
-            if let Some(original) = self
-                .sheets
-                .iter()
-                .find(|sheet| sheet.id == id)
-                .and_then(|sheet| sheet.original)
-                && let Some(slot) = position.get_mut(original)
-            {
-                *slot = Some(index as u32);
-            }
-        }
-        let identity = position
-            .iter()
-            .enumerate()
-            .all(|(index, slot)| *slot == Some(index as u32));
-        if !identity {
+        let (_, identity) = self.source_sheet_positions();
+        if !identity && self.workbook_features.is_none() {
             self.ensure_workbook_features()?;
         }
         let Some(state) = &self.workbook_features else {
             return Ok(());
         };
-        let mut effective = state.current.clone();
-        if !identity {
-            // Names from the source use source positions; names the caller
-            // added already use the current positions.
-            effective.defined_names = state
-                .current
-                .defined_names
-                .iter()
-                .filter_map(|name| match name.local_sheet_id {
-                    Some(old) if state.source.defined_names.contains(name) => {
-                        position.get(old as usize).copied().flatten().map(|new| {
-                            let mut name = name.clone();
-                            name.local_sheet_id = Some(new);
-                            name
-                        })
-                    }
-                    _ => Some(name.clone()),
-                })
-                .collect();
-        }
-        if effective != state.source {
-            self.editor.set_workbook_features(effective);
+        if state.current != state.source {
+            self.editor.set_workbook_features(state.current.clone());
         }
         Ok(())
     }

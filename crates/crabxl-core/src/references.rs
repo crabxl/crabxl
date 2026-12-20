@@ -332,6 +332,190 @@ impl StructuralEdit {
     }
 }
 
+/// A workbook-level sheet catalog edit that affects cross-sheet references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SheetEdit {
+    /// A sheet was renamed from `old_name` to `new_name`.
+    Rename {
+        /// Previous sheet name.
+        old_name: Box<str>,
+        /// New sheet name.
+        new_name: Box<str>,
+    },
+    /// A sheet named `name` at zero-based display index `index` was deleted.
+    Delete {
+        /// Deleted sheet name.
+        name: Box<str>,
+        /// Former zero-based display index of the deleted sheet.
+        index: u32,
+    },
+    /// A sheet moved from zero-based display index `from` to `to`.
+    Move {
+        /// Previous zero-based display index.
+        from: u32,
+        /// New zero-based display index.
+        to: u32,
+    },
+}
+
+impl SheetEdit {
+    /// Rewrite sheet-qualified references in a formula (with or without leading `=`).
+    ///
+    /// External workbook references (`[1]Sheet1!A1`, `'[1]Sheet 1'!A1`) are left untouched.
+    /// Returns `Ok(None)` when nothing changed.
+    pub fn update_formula(&self, formula: &str) -> Result<Option<String>> {
+        if matches!(self, Self::Move { .. }) {
+            return Ok(None);
+        }
+        let (prefix, body) = match formula.strip_prefix('=') {
+            Some(body) => ("=", body),
+            None => ("", formula),
+        };
+        if body.is_empty() || !body.contains('!') {
+            return Ok(None);
+        }
+        let source = format!("={body}");
+        let tokens = crate::tokenize_formula(&source, source.len().saturating_mul(4).max(4096))?;
+        let mut output = String::with_capacity(formula.len() + 16);
+        output.push_str(prefix);
+        let mut changed = false;
+        for token in &tokens {
+            let value = token.value.as_ref();
+            let updated = match (token.kind, token.subtype) {
+                (crate::TokenKind::Operand, crate::TokenSubtype::Range) => {
+                    self.update_operand(value)
+                }
+                (crate::TokenKind::Function, crate::TokenSubtype::Open) => match value.rfind(':') {
+                    Some(split) if !value[..split].contains('(') => self
+                        .update_operand(&value[..split])
+                        .map(|reference| format!("{reference}{}", &value[split..])),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match updated {
+                Some(text) => {
+                    changed = true;
+                    output.push_str(&text);
+                }
+                None => output.push_str(value),
+            }
+        }
+        Ok(changed.then_some(output))
+    }
+
+    fn update_operand(&self, operand: &str) -> Option<String> {
+        if operand.starts_with('[') {
+            return None; // External workbook reference.
+        }
+        let (qualifier, area) = split_qualifier(operand);
+        let qualifier = qualifier?;
+        let unquoted = unquote(qualifier);
+        if unquoted.starts_with('[') {
+            return None; // Quoted external workbook reference.
+        }
+        match self {
+            Self::Rename { old_name, new_name } => {
+                if let Some((first, last)) = unquoted.split_once(':') {
+                    let first_hit = first.eq_ignore_ascii_case(old_name);
+                    let last_hit = last.eq_ignore_ascii_case(old_name);
+                    if !first_hit && !last_hit {
+                        return None;
+                    }
+                    let new_first = if first_hit { new_name.as_ref() } else { first };
+                    let new_last = if last_hit { new_name.as_ref() } else { last };
+                    let formatted = format_sheet_pair(new_first, new_last);
+                    return Some(format!("{formatted}!{area}"));
+                }
+                if !unquoted.eq_ignore_ascii_case(old_name) {
+                    return None;
+                }
+                let formatted = format_sheet_qualifier(new_name);
+                Some(format!("{formatted}!{area}"))
+            }
+            Self::Delete { name, .. } => {
+                if let Some((first, last)) = unquoted.split_once(':') {
+                    if first.eq_ignore_ascii_case(name) || last.eq_ignore_ascii_case(name) {
+                        return Some("#REF!".to_owned());
+                    }
+                    return None;
+                }
+                if unquoted.eq_ignore_ascii_case(name) {
+                    Some("#REF!".to_owned())
+                } else {
+                    None
+                }
+            }
+            Self::Move { .. } => None,
+        }
+    }
+}
+
+fn needs_sheet_quotes(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    if bytes[0].is_ascii_digit() || bytes[0] == b'.' {
+        return true;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.')
+    {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("TRUE") || name.eq_ignore_ascii_case("FALSE") {
+        return true;
+    }
+    if is_r1c1_like(name) || Area::parse(name).is_some() {
+        return true;
+    }
+    false
+}
+
+fn is_r1c1_like(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !matches!(bytes.first(), Some(b'R' | b'r')) {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return true;
+    }
+    if !matches!(bytes[i], b'C' | b'c') {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i == bytes.len()
+}
+
+fn format_sheet_qualifier(name: &str) -> String {
+    if needs_sheet_quotes(name) {
+        format!("'{}'", name.replace('\'', "''"))
+    } else {
+        name.to_owned()
+    }
+}
+
+fn format_sheet_pair(first: &str, last: &str) -> String {
+    if needs_sheet_quotes(first) || needs_sheet_quotes(last) {
+        format!(
+            "'{}:{}'",
+            first.replace('\'', "''"),
+            last.replace('\'', "''")
+        )
+    } else {
+        format!("{first}:{last}")
+    }
+}
+
 fn beyond_edge() -> Error {
     Error::new(
         ErrorKind::InvalidData,
@@ -639,5 +823,108 @@ mod tests {
                 .unwrap(),
             vec![range("A2:A3"), range("C4")]
         );
+    }
+
+    #[test]
+    fn sheet_edit_rewrites_formulas_and_preserves_external_refs() {
+        let rename = SheetEdit::Rename {
+            old_name: "Data".into(),
+            new_name: "Q1 '26".into(),
+        };
+        assert_eq!(
+            rename
+                .update_formula("=Data!A1+'Data'!$B$2#+[1]Data!A1+'[Book.xlsx]Data'!A1")
+                .unwrap()
+                .unwrap(),
+            "='Q1 ''26'!A1+'Q1 ''26'!$B$2#+[1]Data!A1+'[Book.xlsx]Data'!A1"
+        );
+        assert_eq!(
+            rename
+                .update_formula("=SUM(Data:Summary!A1:A5)")
+                .unwrap()
+                .unwrap(),
+            "=SUM('Q1 ''26:Summary'!A1:A5)"
+        );
+
+        let rename_simple = SheetEdit::Rename {
+            old_name: "Q1 '26".into(),
+            new_name: "Sales".into(),
+        };
+        assert_eq!(
+            rename_simple
+                .update_formula("='Q1 ''26'!A1")
+                .unwrap()
+                .unwrap(),
+            "=Sales!A1"
+        );
+
+        let rename_cell_like = SheetEdit::Rename {
+            old_name: "Data".into(),
+            new_name: "A1".into(),
+        };
+        assert_eq!(
+            rename_cell_like
+                .update_formula("=Data!B2")
+                .unwrap()
+                .unwrap(),
+            "='A1'!B2"
+        );
+
+        let delete = SheetEdit::Delete {
+            name: "Data".into(),
+            index: 0,
+        };
+        assert_eq!(
+            delete
+                .update_formula("=Data!A1+SUM(Data:End!B1)+[1]Data!C1")
+                .unwrap()
+                .unwrap(),
+            "=#REF!+SUM(#REF!)+[1]Data!C1"
+        );
+    }
+
+    #[test]
+    fn sheet_edit_updates_defined_name_scopes() {
+        use crate::features::DefinedName;
+        let names = vec![
+            DefinedName {
+                name: "GlobalRef".into(),
+                value: "Data!$A$1".into(),
+                ..Default::default()
+            },
+            DefinedName {
+                name: "LocalZero".into(),
+                local_sheet_id: Some(0),
+                value: "Data!$B$2".into(),
+                ..Default::default()
+            },
+            DefinedName {
+                name: "LocalTwo".into(),
+                local_sheet_id: Some(2),
+                value: "Other!$C$3".into(),
+                ..Default::default()
+            },
+        ];
+
+        let moved = SheetEdit::Move { from: 0, to: 2 }
+            .update_defined_names(&names)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved[0].local_sheet_id, None);
+        assert_eq!(moved[1].local_sheet_id, Some(2));
+        assert_eq!(moved[2].local_sheet_id, Some(1));
+
+        let deleted = SheetEdit::Delete {
+            name: "Data".into(),
+            index: 0,
+        }
+        .update_defined_names(&names)
+        .unwrap()
+        .unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert_eq!(deleted[0].name.as_ref(), "GlobalRef");
+        assert_eq!(deleted[0].value.as_ref(), "#REF!");
+        assert_eq!(deleted[1].name.as_ref(), "LocalTwo");
+        assert_eq!(deleted[1].local_sheet_id, Some(1));
     }
 }

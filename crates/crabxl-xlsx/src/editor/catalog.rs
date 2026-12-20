@@ -32,15 +32,27 @@ impl Created {
 pub(super) struct Removed {
     part: Box<str>,
     relationships: Option<Box<str>>,
+    /// Exclusive child parts (such as slicers or timelines) owned only by this sheet.
+    children: Vec<Box<str>>,
     /// Other parts still point at the worksheet, so its files stay in the package.
     kept: bool,
 }
 impl Removed {
     fn bytes(&self) -> usize {
-        CREATED_BYTES + self.part.len() + self.relationships.as_ref().map_or(0, |part| part.len())
+        CREATED_BYTES
+            + self.part.len()
+            + self.relationships.as_ref().map_or(0, |part| part.len())
+            + self
+                .children
+                .iter()
+                .map(|part| size_of::<Box<str>>() + part.len())
+                .sum::<usize>()
     }
     fn contains(&self, name: &str) -> bool {
-        !self.kept && (self.part.as_ref() == name || self.relationships.as_deref() == Some(name))
+        !self.kept
+            && (self.part.as_ref() == name
+                || self.relationships.as_deref() == Some(name)
+                || self.children.iter().any(|child| child.as_ref() == name))
     }
 }
 pub(super) struct Membership {
@@ -310,34 +322,38 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         drop_part: bool,
         allowance: usize,
     ) -> Result<RemovePlan> {
-        let incoming = self.prepare_membership(originals, allowance)?;
-        let membership = incoming
-            .as_deref()
-            .or(self.membership.as_deref())
-            .ok_or_else(|| invalid("Missing removal catalog membership"))?;
         let removed = if let Some(index) = original {
             let part = self
                 .book
                 .sheets()
                 .get(index)
                 .ok_or_else(|| invalid("Missing removed source identity"))?
-                .part();
-            let rels = crate::package::relationship_part(part);
+                .part()
+                .to_owned();
+            let rels = crate::package::relationship_part(&part);
+            let has_rels = self.parts.iter().any(|p| p.name.as_ref() == rels);
+            let children = if drop_part && has_rels {
+                self.exclusive_slicer_timeline_children(&part, &rels)?
+            } else {
+                Vec::new()
+            };
             Some((
                 index,
                 Removed {
                     part: part.into(),
-                    relationships: self
-                        .parts
-                        .iter()
-                        .any(|p| p.name.as_ref() == rels)
-                        .then(|| rels.into_boxed_str()),
+                    relationships: has_rels.then(|| rels.into_boxed_str()),
+                    children,
                     kept: !drop_part,
                 },
             ))
         } else {
             None
         };
+        let incoming = self.prepare_membership(originals, allowance)?;
+        let membership = incoming
+            .as_deref()
+            .or(self.membership.as_deref())
+            .ok_or_else(|| invalid("Missing removal catalog membership"))?;
         let created = if original.is_none() {
             Some(
                 *membership
@@ -803,4 +819,134 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         self.validate_workbook_patch(0, bytes, false)?;
         Ok(bytes)
     }
+
+    fn exclusive_slicer_timeline_children(
+        &mut self,
+        sheet_part: &str,
+        sheet_rels: &str,
+    ) -> Result<Vec<Box<str>>> {
+        let mut remaining = self.options.resources.max_metadata_bytes;
+        let rels = crate::package::read_relationships(
+            &mut self.book.archive,
+            sheet_rels,
+            self.options.resources,
+            &mut remaining,
+        )?;
+        let mut candidates = Vec::new();
+        for rel in rels.values() {
+            if rel.external {
+                continue;
+            }
+            let kind = rel.kind.rsplit('/').next().unwrap_or("");
+            if matches!(kind, "slicer" | "timeline") {
+                candidates.push(crate::package::resolve_part(sheet_part, &rel.target)?);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut shared = std::collections::HashSet::new();
+        for info in &self.parts {
+            if info.name.as_ref() == sheet_rels {
+                continue;
+            }
+            let Some(source) = crate::package::relationship_source(&info.name) else {
+                continue;
+            };
+            if self
+                .membership
+                .as_deref()
+                .is_some_and(|membership| membership.removes_part(&source))
+            {
+                continue;
+            }
+            let mut budget = self.options.resources.max_metadata_bytes;
+            if let Ok(other_rels) = crate::package::read_relationships(
+                &mut self.book.archive,
+                &info.name,
+                self.options.resources,
+                &mut budget,
+            ) {
+                for rel in other_rels.values() {
+                    if !rel.external
+                        && let Ok(target) = crate::package::resolve_part(&source, &rel.target)
+                        && candidates.contains(&target)
+                    {
+                        shared.insert(target);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for part in candidates {
+            if shared.contains(&part) {
+                continue;
+            }
+            let child_rels = crate::package::relationship_part(&part);
+            if self.parts.iter().any(|p| p.name.as_ref() == child_rels) {
+                out.push(child_rels.into_boxed_str());
+            }
+            out.push(part.into_boxed_str());
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn part_contains_ascii_ci(&mut self, part: &str, needle: &str) -> Result<bool> {
+        if needle.is_empty() {
+            return Ok(false);
+        }
+        let Ok(mut entry) = self.book.archive.by_name(part) else {
+            return Ok(false);
+        };
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|error| Error::caused_by(ErrorKind::Io, "Cannot scan package part", error))?;
+        Ok(contains_ascii_ci(&buf, needle.as_bytes()))
+    }
+
+    pub(crate) fn workbook_has_defined_names(&mut self) -> Result<bool> {
+        let part = self.book.workbook_part.to_owned();
+        self.part_contains_ascii_ci(&part, "definedNames")
+    }
+
+    pub(crate) fn sheet_may_reference(&mut self, original: usize, needle: &str) -> Result<bool> {
+        let Some(info) = self.book.sheets().get(original) else {
+            return Ok(false);
+        };
+        let part = info.part().to_owned();
+        if self.part_contains_ascii_ci(&part, needle)? {
+            return Ok(true);
+        }
+        let rels_part = crate::package::relationship_part(&part);
+        if self.book.archive.index_for_name(&rels_part).is_none() {
+            return Ok(false);
+        }
+        let mut remaining = self.options.resources.max_metadata_bytes;
+        let rels = crate::package::read_relationships(
+            &mut self.book.archive,
+            &rels_part,
+            self.options.resources,
+            &mut remaining,
+        )?;
+        for rel in rels.values() {
+            if rel.external {
+                continue;
+            }
+            let kind = rel.kind.rsplit('/').next().unwrap_or("");
+            if matches!(kind, "drawing" | "chart" | "pivotTable") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }

@@ -266,6 +266,18 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             drop_part,
             maximum.saturating_sub(self.managed_retained_bytes()),
         )?;
+        let removed_name: Box<str> = self.bank.sheet(id)?.name().into();
+        let removed_display = self
+            .bank
+            .sheets()
+            .position(|(sheet, _)| sheet == id)
+            .ok_or_else(|| Error::new(ErrorKind::SheetNotFound, "Unknown loaded sheet identity"))?
+            as u32;
+        let sheet_edit = crabxl_core::SheetEdit::Delete {
+            name: removed_name.clone(),
+            index: removed_display,
+        };
+        let ref_plan = self.plan_sheet_edit(&sheet_edit, Some(id))?;
         self.reserve_workbook_patch(plan.bytes.saturating_add(plan.scratch_bytes))?;
         let view = self.active_view_index();
         let detached = match self.bank.remove_sheet(id) {
@@ -278,6 +290,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         self.sheets.remove(index);
         self.bank.set_active_view_index(view);
         self.editor.commit_remove(plan, view);
+        self.apply_sheet_edit(ref_plan)?;
         self.rebalance()?;
         Ok(detached)
     }
@@ -303,9 +316,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         );
         Ok(originals)
     }
-    /// Rename a stable source-backed identity without decoding cells or changing
-    /// its original part. Catalog/model changes share one preflight allowance.
-    /// Existing formula and defined-name expressions are not rewritten.
+    /// Rename a stable source-backed identity without decoding unaffected sheets
+    /// or changing its original part. Rewrites formulas, defined names, charts,
+    /// pivot caches, conditional formats, data validations, and internal
+    /// hyperlinks that reference the renamed sheet.
     pub fn rename_sheet(&mut self, id: SheetId, name: impl Into<Box<str>>) -> Result<()> {
         let index = self
             .sheets
@@ -314,28 +328,37 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .ok_or_else(|| Error::new(ErrorKind::SheetNotFound, "Unknown loaded sheet identity"))?;
         let name = name.into();
         crate::encode::validate_catalog_name(&name)?;
-        if self.bank.sheet(id)?.name() == name.as_ref() {
+        let old_name: Box<str> = self.bank.sheet(id)?.name().into();
+        if old_name.as_ref() == name.as_ref() {
             return Ok(());
         }
+        let sheet_edit = crabxl_core::SheetEdit::Rename {
+            old_name,
+            new_name: name.clone(),
+        };
         if self.editor.membership_is_dirty() {
             let planned = self.editor.prepare_membership_metadata()?;
             self.reserve_workbook_patch(planned)?;
+            let ref_plan = self.plan_sheet_edit(&sheet_edit, None)?;
             if let Err(error) = self.bank.rename_sheet(id, name) {
                 self.rebalance()?;
                 return Err(error);
             }
             self.editor
                 .commit_active_view(self.active_view_index(), planned);
+            self.apply_sheet_edit(ref_plan)?;
             return self.rebalance();
         }
         let planned = self.editor.prepare_name(index, &name)?;
         self.reserve_workbook_patch(planned)?;
+        let ref_plan = self.plan_sheet_edit(&sheet_edit, None)?;
         let patch_name = name.clone();
         if let Err(error) = self.bank.rename_sheet(id, name) {
             self.rebalance()?;
             return Err(error);
         }
         self.editor.commit_name(index, patch_name, planned);
+        self.apply_sheet_edit(ref_plan)?;
         self.rebalance()
     }
     /// Reorder a source sheet to a zero-based display position without decoding
@@ -365,6 +388,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             }
             self.bank.set_active_view_index(view);
             self.editor.commit_active_view(view, planned);
+            self.sync_defined_names_for_move(current as u32, position as u32)?;
             return self.rebalance();
         }
         self.rebalance()?;
@@ -382,6 +406,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         self.bank.move_sheet(id, position)?;
         self.bank.set_active_view_index(view);
         self.editor.commit_order(plan);
+        self.sync_defined_names_for_move(current as u32, position as u32)?;
         self.rebalance()
     }
     /// Select a visible original sheet by stable identity without materializing
@@ -513,4 +538,192 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .ok_or_else(budget)?;
         self.bank.set_memory_allowance(available)
     }
+
+    fn sync_defined_names_for_move(&mut self, from: u32, to: u32) -> Result<()> {
+        if self.workbook_features.is_none() {
+            return Ok(());
+        }
+        let edit = crabxl_core::SheetEdit::Move { from, to };
+        let names = self.workbook_features()?.defined_names.clone();
+        if let Some(updated) = edit.update_defined_names(&names)? {
+            let mut features = self.workbook_features()?.clone();
+            features.defined_names = updated;
+            self.set_workbook_features(features)?;
+        }
+        Ok(())
+    }
+
+    fn plan_sheet_edit(
+        &mut self,
+        edit: &crabxl_core::SheetEdit,
+        skip_sheet: Option<SheetId>,
+    ) -> Result<SheetRefPlan> {
+        let needle = match edit {
+            crabxl_core::SheetEdit::Rename { old_name, .. } => old_name.as_ref(),
+            crabxl_core::SheetEdit::Delete { name, .. } => name.as_ref(),
+            crabxl_core::SheetEdit::Move { .. } => return Ok(SheetRefPlan::default()),
+        };
+        let mut plan = SheetRefPlan::default();
+
+        // Check chartsheets (always small XML parts).
+        let chartsheets: Vec<SheetId> = self
+            .sheets
+            .iter()
+            .filter(|entry| {
+                entry.kind == crate::SheetKind::ChartSheet && Some(entry.id) != skip_sheet
+            })
+            .map(|entry| entry.id)
+            .collect();
+        for other in chartsheets {
+            let mut charts = self.sheet_charts(other)?.to_vec();
+            let mut changed = false;
+            for chart in &mut charts {
+                if let Some(space) = edit.update_chart(&chart.space)? {
+                    chart.space = space;
+                    changed = true;
+                }
+            }
+            if changed {
+                plan.charts.push((other, charts));
+            }
+        }
+
+        // Check worksheets lazily: skip unmaterialized source sheets whose XML
+        // and drawing/chart/pivot parts cannot possibly reference `needle`.
+        let worksheets: Vec<(SheetId, Option<usize>, bool, bool)> = self
+            .sheets
+            .iter()
+            .filter(|entry| {
+                entry.kind == crate::SheetKind::Worksheet && Some(entry.id) != skip_sheet
+            })
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry.original,
+                    entry.loaded,
+                    entry.features.is_some(),
+                )
+            })
+            .collect();
+        for (other, original, loaded, has_features) in worksheets {
+            if !loaded
+                && !has_features
+                && let Some(orig) = original
+                && !self.editor.sheet_may_reference(orig, needle)?
+            {
+                continue;
+            }
+            let host = self.bank.sheet(other)?.name().to_owned();
+
+            // Pivot caches.
+            let pivots = self.sheet_pivots(other)?.to_vec();
+            if !pivots.is_empty() {
+                let mut updated_pivots = pivots.clone();
+                let mut pivots_changed = false;
+                for pivot in &mut updated_pivots {
+                    if let Some(updated) = edit.update_pivot(pivot, &host)? {
+                        *pivot = updated;
+                        pivots_changed = true;
+                    }
+                }
+                if pivots_changed {
+                    plan.pivots.push((other, updated_pivots));
+                }
+            }
+
+            // Charts.
+            let charts = self.sheet_charts(other)?.to_vec();
+            if !charts.is_empty() {
+                let mut updated_charts = charts.clone();
+                let mut charts_changed = false;
+                for chart in &mut updated_charts {
+                    if let Some(space) = edit.update_chart(&chart.space)? {
+                        chart.space = space;
+                        charts_changed = true;
+                    }
+                }
+                if charts_changed {
+                    plan.charts.push((other, updated_charts));
+                }
+            }
+
+            // Conditional formatting & data validation formulas.
+            if let Some(features) = edit.update_sheet_features(self.sheet_features(other)?)? {
+                plan.features.push((other, features));
+            }
+
+            // Internal hyperlink locations.
+            let mut links = Vec::new();
+            for (address, link) in self.hyperlinks(other)?.iter() {
+                let Some(location) = link.location.as_deref() else {
+                    continue;
+                };
+                if let Some(updated) = edit.update_formula(location)? {
+                    let mut link = link.clone();
+                    link.location = Some(updated.into());
+                    links.push((address, link));
+                }
+            }
+            if !links.is_empty() {
+                plan.links.push((other, links));
+            }
+
+            // Cell formulas.
+            let mut formulas = Vec::new();
+            for cell in self.sheet(other)?.cells() {
+                if let Some(value) = edit.update_value(&cell.value)? {
+                    formulas.push((cell.address, value));
+                }
+            }
+            if !formulas.is_empty() {
+                plan.formulas.push((other, formulas));
+            }
+        }
+
+        // Defined names (only load workbook_features if already loaded or present).
+        if self.workbook_features.is_some() || self.editor.workbook_has_defined_names()? {
+            let names = self.workbook_features()?.defined_names.clone();
+            plan.names = edit.update_defined_names(&names)?;
+        }
+
+        Ok(plan)
+    }
+
+    fn apply_sheet_edit(&mut self, plan: SheetRefPlan) -> Result<()> {
+        for (sheet, formulas) in plan.formulas {
+            for (address, value) in formulas {
+                self.upsert_value(sheet, address, value)?;
+            }
+        }
+        for (sheet, links) in plan.links {
+            for (address, link) in links {
+                self.set_hyperlink(sheet, address, Some(link))?;
+            }
+        }
+        for (sheet, features) in plan.features {
+            self.set_sheet_features(sheet, features)?;
+        }
+        for (sheet, charts) in plan.charts {
+            self.set_sheet_charts(sheet, charts)?;
+        }
+        for (sheet, pivots) in plan.pivots {
+            self.set_sheet_pivots(sheet, pivots)?;
+        }
+        if let Some(names) = plan.names {
+            let mut features = self.workbook_features()?.clone();
+            features.defined_names = names;
+            self.set_workbook_features(features)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SheetRefPlan {
+    formulas: Vec<(SheetId, Vec<(CellAddress, CellValue)>)>,
+    links: Vec<(SheetId, Vec<(CellAddress, crabxl_core::Hyperlink)>)>,
+    features: Vec<(SheetId, crabxl_core::SheetFeatures)>,
+    charts: Vec<(SheetId, Vec<crabxl_core::drawing::Chart>)>,
+    pivots: Vec<(SheetId, Vec<crabxl_core::features::PivotTable>)>,
+    names: Option<Vec<crabxl_core::features::DefinedName>>,
 }
