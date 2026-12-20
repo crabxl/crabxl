@@ -473,7 +473,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         {
             return Ok(None);
         }
-        let spool = created_spool::CreatedSheetSpool::start(None)?;
+        let spool = created_spool::CreatedSheetSpool::start(None, self.bank.epoch())?;
         self.sheets[index].created_spool = Some(spool);
         self.sheets[index].loaded = false;
         Ok(Some(index))

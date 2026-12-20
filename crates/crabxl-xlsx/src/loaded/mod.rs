@@ -758,7 +758,6 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 self.bank.style_catalog(),
                 self.options.resources,
                 read_options,
-                self.bank.epoch(),
             )?;
             self.bank.replace_sheet(id, incoming)?;
             Ok(())
@@ -797,6 +796,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             let id = source.id;
             let sheet = self.bank.sheet(id)?;
             let eligible = spool.level() == target_level
+                && spool.epoch() == self.bank.epoch()
                 && !data_only
                 && !iso_dates
                 && source

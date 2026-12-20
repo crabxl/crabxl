@@ -47,11 +47,12 @@ pub(crate) enum CreatedSpoolArchive<'a> {
 pub(crate) struct CreatedSheetSpool {
     state: CreatedSpoolState,
     next_row: u32,
+    epoch: DateEpoch,
     date_styles: [Option<StyleId>; 4],
 }
 
 impl CreatedSheetSpool {
-    pub(crate) fn start(temp_dir: Option<&Path>) -> Result<Self> {
+    pub(crate) fn start(temp_dir: Option<&Path>, epoch: DateEpoch) -> Result<Self> {
         let file = crate::spool::named(temp_dir, Some(".crabxl-created-")).map_err(|error| {
             Error::caused_by(ErrorKind::Io, "Cannot create worksheet spool", error)
         })?;
@@ -65,8 +66,13 @@ impl CreatedSheetSpool {
         Ok(Self {
             state: CreatedSpoolState::Open(Box::new(spool)),
             next_row: 0,
+            epoch,
             date_styles: [None; 4],
         })
+    }
+
+    pub(crate) fn epoch(&self) -> DateEpoch {
+        self.epoch
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -211,9 +217,9 @@ impl CreatedSheetSpool {
         catalog: Option<&StyleCatalog>,
         limits: ResourceLimits,
         read_options: ReadOptions,
-        epoch: DateEpoch,
     ) -> Result<()> {
         self.finalize()?;
+        let epoch = self.epoch;
         let imported = match catalog {
             Some(catalog) => Some(ImportedStyles::new(catalog.clone(), usize::MAX)?),
             None => None,
