@@ -10,6 +10,68 @@ impl<R: Read + Seek> WorkbookReader<R> {
             self.limits.max_metadata_bytes.min(usize::MAX as u64) as usize,
         )
     }
+    /// Fast check for whether an unloaded worksheet contains any `<hyperlinks>`
+    /// declarations. Scans decompressed bytes with SIMD substring search first
+    /// so worksheets without hyperlinks skip full XML event parsing; falls back
+    /// to [`Self::hyperlinks_with_allowance`] when `"hyperlinks"` (or UTF-16)
+    /// appears.
+    pub(crate) fn sheet_has_hyperlinks(&mut self, name: &str, maximum: usize) -> Result<bool> {
+        let part = self.hyperlink_sheet_part(name)?;
+        let mut file = self.archive.by_name(&part).map_err(|cause| {
+            Error::caused_by(ErrorKind::Archive, "Cannot open hyperlink worksheet", cause)
+                .with_part(&part)
+        })?;
+        let needle = b"hyperlinks";
+        let finder = memchr::memmem::Finder::new(needle);
+        let overlap = needle.len() - 1;
+        let max_bytes = self.limits.max_part_bytes;
+        let mut buf = vec![0u8; 64 * 1024 + overlap];
+        let mut keep = 0usize;
+        let mut total = 0u64;
+        let mut first_chunk = true;
+        let mut maybe_present = false;
+        loop {
+            let read = file.read(&mut buf[keep..]).map_err(|cause| {
+                Error::caused_by(ErrorKind::Io, "Cannot scan hyperlink worksheet", cause)
+                    .with_part(&part)
+            })?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > max_bytes {
+                return Err(Error::new(
+                    ErrorKind::LimitExceeded,
+                    "Worksheet exceeds configured part byte limit",
+                )
+                .with_part(&part));
+            }
+            let filled = keep + read;
+            let window = &buf[..filled];
+            if first_chunk {
+                first_chunk = false;
+                if window.starts_with(&[0xFF, 0xFE])
+                    || window.starts_with(&[0xFE, 0xFF])
+                    || window.get(..4).is_some_and(|head| head.contains(&0))
+                {
+                    maybe_present = true;
+                    break;
+                }
+            }
+            if finder.find(window).is_some() {
+                maybe_present = true;
+                break;
+            }
+            keep = filled.min(overlap);
+            buf.copy_within(filled - keep..filled, 0);
+        }
+        drop(file);
+        if !maybe_present {
+            return Ok(false);
+        }
+        let links = self.hyperlinks_with_allowance(name, maximum)?;
+        Ok(!links.is_empty())
+    }
     pub(crate) fn hyperlinks_with_allowance(
         &mut self,
         name: &str,

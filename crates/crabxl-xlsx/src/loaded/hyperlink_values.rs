@@ -129,12 +129,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 .retained_data_bytes
                 .min(self.options.workbook.max_bytes)
                 .saturating_sub(self.managed_retained_bytes());
-            let links = self
+            let has_links = self
                 .editor
                 .book
-                .hyperlinks_with_allowance(self.sheets[index].name.as_ref(), available)?;
-            let has_links = !links.is_empty();
-            drop(links);
+                .sheet_has_hyperlinks(self.sheets[index].name.as_ref(), available)?;
             if has_links {
                 self.sheet(self.sheets[index].id)?;
             }
