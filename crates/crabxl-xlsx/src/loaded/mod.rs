@@ -803,6 +803,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                     .features
                     .as_ref()
                     .is_none_or(|state| state.current == state.source)
+                && !self.editor.has_created_feature_patch(id)
                 && sheet.hyperlinks().is_empty()
                 && sheet.merged_ranges().ranges().is_empty()
                 && sheet.dimensions().rows().is_empty()

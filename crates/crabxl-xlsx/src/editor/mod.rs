@@ -246,6 +246,15 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     pub(crate) fn iso_dates(&self) -> bool {
         self.dates.1
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_created_feature_patch(&self, id: crabxl_core::SheetId) -> bool {
+        self.membership.as_ref().is_some_and(|membership| {
+            membership.created.values().any(|created| {
+                created.bank_id == Some(id)
+                    && self.feature_patches.contains_key(created.part.as_str())
+            })
+        })
+    }
     pub(crate) fn epoch(&self) -> DateEpoch {
         self.dates.0.unwrap_or(if self.book.date_1904() {
             DateEpoch::Mac1904
