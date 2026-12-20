@@ -48,9 +48,11 @@ impl<R: Read + Seek> WorkbookReader<R> {
             )
             .with_part(part));
         }
+        const INLINE_ASSET_THRESHOLD_BYTES: usize = 32 * 1024;
         let threshold = self
             .limits
             .input_buffer_bytes
+            .min(INLINE_ASSET_THRESHOLD_BYTES)
             .min(self.limits.max_materialized_bytes);
         if input.size() <= threshold as u64 {
             let mut data = Vec::new();
