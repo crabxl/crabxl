@@ -1218,3 +1218,48 @@ fn workbook_save_streams_direct_zip_and_preserves_scalar_round_trips() {
     assert_eq!(sheet.value("G2").unwrap(), Value::Text("a & b".into()));
     assert_eq!(sheet.value("H2").unwrap(), Value::Text("line\n2".into()));
 }
+
+#[cfg(unix)]
+#[test]
+fn direct_zip_saves_preserve_existing_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let wb_path = dir.path().join("wb_perms.xlsx");
+    let mut book = Workbook::new().unwrap();
+    book.add_worksheet("S")
+        .unwrap()
+        .set_value("A1", 1_i64)
+        .unwrap();
+    book.save(&wb_path).unwrap();
+    std::fs::set_permissions(&wb_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    // Overwrite through Workbook::save (DirectZip path) and verify mode is kept.
+    let mut loaded = Workbook::open(&wb_path).unwrap();
+    loaded
+        .worksheet("S")
+        .unwrap()
+        .set_value("A2", 2_i64)
+        .unwrap();
+    loaded.save(&wb_path).unwrap();
+    let mode = std::fs::metadata(&wb_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640);
+
+    // Overwrite through Writer::create (DirectZip path) and verify mode is kept.
+    let writer_path = dir.path().join("writer_perms.xlsx");
+    std::fs::write(&writer_path, b"placeholder").unwrap();
+    std::fs::set_permissions(&writer_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let mut writer = Writer::create(&writer_path, &WriteOptions::default()).unwrap();
+    writer
+        .add_worksheet("S")
+        .unwrap()
+        .append_row(("ok",))
+        .unwrap();
+    writer.finish().unwrap();
+    let mode = std::fs::metadata(&writer_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o640);
+}

@@ -45,6 +45,7 @@ pub(crate) struct DirectZip {
     entries: Vec<DirectZipEntry>,
     scratch: Vec<u8>,
     comment: Vec<u8>,
+    existing_permissions: Option<std::fs::Permissions>,
 }
 
 impl DirectZip {
@@ -54,7 +55,18 @@ impl DirectZip {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let staging = NamedTempFile::new_in(parent)?;
+        let existing_permissions = std::fs::metadata(&target)
+            .ok()
+            .map(|metadata| metadata.permissions());
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".crabxl-save-").suffix(".tmp");
+        #[cfg(unix)]
+        if existing_permissions.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            // Requested at creation so the process umask applies as for any new file.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let staging = builder.tempfile_in(parent)?;
         Ok(Self {
             writer: BufWriter::with_capacity(buffer_bytes.max(256 * 1024), staging),
             target,
@@ -62,6 +74,7 @@ impl DirectZip {
             entries: Vec::with_capacity(16),
             scratch: Vec::with_capacity(8 * 1024),
             comment: Vec::new(),
+            existing_permissions,
         })
     }
 
@@ -278,7 +291,13 @@ impl DirectZip {
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?;
         let file: &File = staging.as_file();
-        let _ = file;
+        if let Some(permissions) = std::fs::metadata(&self.target)
+            .ok()
+            .map(|metadata| metadata.permissions())
+            .or(self.existing_permissions)
+        {
+            file.set_permissions(permissions)?;
+        }
         staging.persist(&self.target).map_err(|err| err.error)?;
         Ok(())
     }
