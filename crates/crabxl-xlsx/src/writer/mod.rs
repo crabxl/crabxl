@@ -714,26 +714,33 @@ impl<W: Write + Seek> PackageSink for ZipWriter<W> {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-struct DirectPackageSink<'a> {
-    zip: &'a mut crate::direct_zip::DirectZip,
+struct DirectPackageSink {
+    zip: Option<crate::direct_zip::DirectZip>,
     level: u8,
-    buf: Vec<u8>,
 }
 #[cfg(not(target_arch = "wasm32"))]
-impl PackageSink for DirectPackageSink<'_> {
-    type PartWriter = Vec<u8>;
+impl PackageSink for DirectPackageSink {
+    type PartWriter = crate::direct_zip::DirectSheetStream;
     fn write_part(
         &mut self,
         name: &str,
         _options: SimpleFileOptions,
         write: impl FnOnce(&mut Self::PartWriter) -> io::Result<()>,
     ) -> Result<()> {
-        self.buf.clear();
-        write(&mut self.buf)
-            .map_err(|error| io_error("Cannot encode XLSX metadata part", error).with_part(name))?;
-        self.zip
-            .write_part_bytes(name, self.level, &self.buf)
-            .map_err(|error| io_error("Cannot write XLSX metadata part", error).with_part(name))
+        let zip = self
+            .zip
+            .take()
+            .ok_or_else(|| state("Direct ZIP archive is unavailable"))?;
+        let mut stream = zip
+            .start_stream(name.to_owned(), self.level)
+            .map_err(|error| io_error("Cannot start XLSX metadata part", error).with_part(name))?;
+        write(&mut stream)
+            .map_err(|error| io_error("Cannot write XLSX metadata part", error).with_part(name))?;
+        let (zip, _) = stream
+            .finish()
+            .map_err(|error| io_error("Cannot finish XLSX metadata part", error).with_part(name))?;
+        self.zip = Some(zip);
+        Ok(())
     }
 }
 fn write_part<S: PackageSink>(

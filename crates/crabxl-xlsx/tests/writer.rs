@@ -3230,4 +3230,19 @@ fn direct_zip_streams_data_descriptors_falls_back_for_interleaved_and_aborts_ato
         .unwrap();
     wa.abort().unwrap();
     assert_eq!(std::fs::read(&aborted_path).unwrap(), b"original");
+
+    // 4. Writer created with create_file can still finalize into an alternate sink via finish()
+    //    without touching the target path.
+    let alt_target = dir.path().join("untouched.xlsx");
+    std::fs::write(&alt_target, b"keep").unwrap();
+    let mut w_alt = WorkbookWriter::create_file(&alt_target, WriteOptions::default()).unwrap();
+    w_alt.start_sheet("Alt").unwrap();
+    w_alt
+        .write_row_with(RowIndex::new(0).unwrap(), |cells| cells.integer(123))
+        .unwrap();
+    let bytes = w_alt.finish(Cursor::new(Vec::new())).unwrap().into_inner();
+    assert_eq!(std::fs::read(&alt_target).unwrap(), b"keep");
+    let mut ar = WorkbookReader::new(Cursor::new(bytes)).unwrap();
+    let arows = ar.read_sheet("Alt").unwrap().rows;
+    assert_eq!(arows[0].cells[0].value, CellValue::Integer(123));
 }

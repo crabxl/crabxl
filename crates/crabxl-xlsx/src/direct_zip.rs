@@ -256,6 +256,11 @@ impl DirectZip {
         Ok(zip)
     }
 
+    /// Retain only central-directory entries matching `keep` (e.g. drop worksheets removed before finish).
+    pub(crate) fn retain_entries(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|entry| keep(&entry.name));
+    }
+
     /// Write the Central Directory, optional Zip64 EOCD/Locator, and EOCD, then
     /// atomically persist the staging file to `target`.
     pub(crate) fn finish(mut self) -> io::Result<()> {
@@ -270,6 +275,23 @@ impl DirectZip {
         let _ = file;
         staging.persist(&self.target).map_err(|err| err.error)?;
         Ok(())
+    }
+
+    /// Finalize the archive in the staging file and stream it into `output` without
+    /// persisting to `target` (supports `Writer::create` finalized via `finish_into`).
+    pub(crate) fn finish_into_writer<W: Write>(mut self, mut output: W) -> io::Result<W> {
+        let cd_bytes = encode_central_directory(&self.entries, self.offset);
+        self.write_bytes(&cd_bytes)?;
+        self.writer.flush()?;
+        let mut staging = self
+            .writer
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        io::Seek::rewind(staging.as_file_mut())?;
+        let mut reader = io::BufReader::with_capacity(256 * 1024, staging.as_file_mut());
+        io::copy(&mut reader, &mut output)?;
+        output.flush()?;
+        Ok(output)
     }
 }
 

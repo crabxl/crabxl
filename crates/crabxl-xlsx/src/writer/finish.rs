@@ -153,20 +153,28 @@ impl WorkbookWriter {
         self.temporary_bytes = 0;
         first_error.map_or(Ok(()), Err)
     }
-    /// Package completed worksheets directly into the atomic staging file opened by
-    /// [`WorkbookWriter::create_file`] and persist it to the target path.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn finish_file(mut self) -> Result<()> {
-        if self.direct_zip.is_none()
-            && !self
+    fn has_direct_zip(&self) -> bool {
+        self.direct_zip.is_some()
+            || self
                 .active
                 .as_ref()
                 .is_some_and(|s| matches!(s.output, SheetOutput::Direct(_)))
-            && !self
+            || self
                 .paused
                 .iter()
                 .any(|s| matches!(s.output, SheetOutput::Direct(_)))
-        {
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_direct_archive(
+        &mut self,
+        mut identity: impl FnMut(u64, Option<&str>) -> Result<()>,
+    ) -> Result<crate::direct_zip::DirectZip> {
+        if self.poisoned {
+            return Err(state("Writer is poisoned after a previous failure"));
+        }
+        if !self.has_direct_zip() {
             return Err(state("Writer was not created with create_file; use finish"));
         }
         self.close_sheet()?;
@@ -220,17 +228,66 @@ impl WorkbookWriter {
             .compression_level
             .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
         let options = compression_options(self.options.compression_level);
+        let live_maximum = self
+            .options
+            .max_metadata_bytes
+            .saturating_sub(self.catalog_bytes())
+            .saturating_sub(self.style_memory_bytes());
         let sheet_parts = assign_sheet_parts(&self.sheets);
+        // Drop any direct-streamed worksheet entries whose sheet was removed before finish.
+        direct.retain_entries(|name| sheet_parts.iter().any(|p| p == name));
         for (sheet, part) in self.sheets.iter_mut().zip(sheet_parts.iter()) {
+            let mut external = false;
             if sheet.direct_part.is_none() {
                 let file = sheet
                     .file
                     .as_mut()
                     .ok_or_else(|| state("Missing worksheet temporary file"))?;
+                let size = file.spool_len().map_err(|error| {
+                    io_error("Cannot inspect worksheet temporary file", error).with_part(part)
+                })?;
                 let precompressed = sheet
                     .compressed_level
                     .filter(|_| sheet.live_events.is_none());
-                if let Some(compressed_level) = precompressed {
+                if let Some(events) = &mut sheet.live_events {
+                    use std::io::Read;
+                    file.rewind().map_err(|error| {
+                        io_error("Cannot rewind worksheet temporary file", error).with_part(part)
+                    })?;
+                    let (body, envelope) = sheet
+                        .live_insert
+                        .ok_or_else(|| state("Missing deferred hyperlink insertion position"))?;
+                    let mut stream = direct.start_stream(part.clone(), level).map_err(|error| {
+                        io_error("Cannot start live hyperlink worksheet", error).with_part(part)
+                    })?;
+                    io::copy(&mut (&mut *file).take(body), &mut stream).map_err(|cause| {
+                        io_error("Cannot package live hyperlink worksheet", cause)
+                    })?;
+                    let store = self
+                        .live_links
+                        .as_mut()
+                        .ok_or_else(|| state("Missing live hyperlink store"))?;
+                    external = live_hyperlinks::write_events(
+                        &mut stream,
+                        events,
+                        store,
+                        live_maximum,
+                        live_hyperlinks::EventOutput::Links {
+                            prefix: &hyperlinks::relationship_prefix(
+                                sheet.relationships.as_deref(),
+                            )?,
+                            envelope,
+                        },
+                        self.options.max_sheet_bytes.saturating_sub(size),
+                        &mut identity,
+                    )?;
+                    io::copy(&mut *file, &mut stream)
+                        .map_err(|cause| io_error("Cannot finish live worksheet footer", cause))?;
+                    let (returned, _) = stream.finish().map_err(|error| {
+                        io_error("Cannot finish live hyperlink worksheet", error).with_part(part)
+                    })?;
+                    direct = returned;
+                } else if let Some(compressed_level) = precompressed {
                     if compressed_level == level {
                         let copy_res = if let Some(bytes) = sheet.compressed_memory.as_deref() {
                             (|| -> io::Result<()> {
@@ -316,6 +373,50 @@ impl WorkbookWriter {
                         })?;
                 }
             }
+            if external {
+                let rel_part = crate::package::relationship_part(part);
+                let mut stream = direct
+                    .start_stream(rel_part.clone(), level)
+                    .map_err(|error| {
+                        io_error("Cannot start hyperlink relationships", error).with_part(&rel_part)
+                    })?;
+                if let Some(base) = &sheet.relationships {
+                    stream
+                        .write_all(&base[..base.len() - b"</Relationships>".len()])
+                        .map_err(|cause| io_error("Cannot merge feature relationships", cause))?;
+                }
+                live_hyperlinks::write_events(
+                    &mut stream,
+                    sheet
+                        .live_events
+                        .as_mut()
+                        .ok_or_else(|| state("Missing live hyperlink events"))?,
+                    self.live_links
+                        .as_mut()
+                        .ok_or_else(|| state("Missing live hyperlink store"))?,
+                    live_maximum,
+                    live_hyperlinks::EventOutput::Relationships {
+                        prefix: &hyperlinks::relationship_prefix(sheet.relationships.as_deref())?,
+                        envelope: sheet.relationships.is_none(),
+                    },
+                    self.options.max_sheet_bytes.saturating_sub(
+                        sheet
+                            .relationships
+                            .as_ref()
+                            .map_or(0, |bytes| bytes.len() as u64),
+                    ),
+                    |_, _| Ok(()),
+                )?;
+                if sheet.relationships.is_some() {
+                    stream
+                        .write_all(b"</Relationships>")
+                        .map_err(|cause| io_error("Cannot close combined relationships", cause))?;
+                }
+                let (returned, _) = stream.finish().map_err(|error| {
+                    io_error("Cannot package hyperlink relationships", error).with_part(rel_part)
+                })?;
+                direct = returned;
+            }
             if let Some(file) = &mut sheet.relationship_spool {
                 let rel_part = crate::package::relationship_part(part);
                 file.rewind()
@@ -327,7 +428,9 @@ impl WorkbookWriter {
                             .with_part(rel_part)
                     })?;
             }
-            if let Some(relationships) = &sheet.relationships {
+            if let Some(relationships) = &sheet.relationships
+                && !external
+            {
                 let relationship_part = crate::package::relationship_part(part);
                 direct
                     .write_part_bytes(&relationship_part, level, relationships)
@@ -338,41 +441,52 @@ impl WorkbookWriter {
             }
             if let Some(output) = &sheet.features {
                 for feature_part in &output.parts {
-                    let mut buf = Vec::new();
-                    feature_part.bytes.write_to(&mut buf).map_err(|error| {
-                        io_error("Cannot package worksheet feature part", error)
-                            .with_part(&feature_part.name)
-                    })?;
-                    direct
-                        .write_part_bytes(&feature_part.name, level, &buf)
+                    let mut stream = direct
+                        .start_stream(feature_part.name.clone(), level)
                         .map_err(|error| {
                             io_error("Cannot package worksheet feature part", error)
                                 .with_part(&feature_part.name)
                         })?;
+                    feature_part.bytes.write_to(&mut stream).map_err(|error| {
+                        io_error("Cannot package worksheet feature part", error)
+                            .with_part(&feature_part.name)
+                    })?;
+                    let (returned, _) = stream.finish().map_err(|error| {
+                        io_error("Cannot package worksheet feature part", error)
+                            .with_part(&feature_part.name)
+                    })?;
+                    direct = returned;
                 }
             }
         }
         let workbook_features = self.workbook_features.take();
-        {
-            let mut sink = DirectPackageSink {
-                zip: &mut direct,
-                level,
-                buf: Vec::with_capacity(4096),
-            };
-            package_metadata(
-                &mut sink,
-                &self.sheets,
-                &sheet_parts,
-                self.styles
-                    .as_ref()
-                    .ok_or_else(|| state("Writer style catalog is released"))?
-                    .catalog(),
-                &self.options,
-                options,
-                active_view,
-                workbook_features.as_deref(),
-            )?;
-        }
+        let mut sink = DirectPackageSink {
+            zip: Some(direct),
+            level,
+        };
+        package_metadata(
+            &mut sink,
+            &self.sheets,
+            &sheet_parts,
+            self.styles
+                .as_ref()
+                .ok_or_else(|| state("Writer style catalog is released"))?
+                .catalog(),
+            &self.options,
+            options,
+            active_view,
+            workbook_features.as_deref(),
+        )?;
+        sink.zip
+            .take()
+            .ok_or_else(|| state("Direct ZIP archive is unavailable"))
+    }
+
+    /// Package completed worksheets directly into the atomic staging file opened by
+    /// [`WorkbookWriter::create_file`] and persist it to the target path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_file(mut self) -> Result<()> {
+        let direct = self.finish_direct_archive(|_, _| Ok(()))?;
         direct
             .finish()
             .map_err(|error| io_error("Cannot finalize direct XLSX ZIP", error))?;
@@ -392,6 +506,15 @@ impl WorkbookWriter {
         workspace_bytes: usize,
         mut identity: impl FnMut(u64, Option<&str>) -> Result<()>,
     ) -> Result<W> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.has_direct_zip() {
+            let direct = self.finish_direct_archive(identity)?;
+            let output = direct
+                .finish_into_writer(output)
+                .map_err(|error| io_error("Cannot finalize direct XLSX ZIP", error))?;
+            self.abort()?;
+            return Ok(output);
+        }
         self.options.max_metadata_bytes = self
             .options
             .max_metadata_bytes
@@ -456,7 +579,7 @@ impl WorkbookWriter {
             .saturating_sub(self.catalog_bytes())
             .saturating_sub(self.style_memory_bytes());
         let sheet_parts = assign_sheet_parts(&self.sheets);
-        for (index, (sheet, part)) in self.sheets.iter_mut().zip(sheet_parts.iter()).enumerate() {
+        for (sheet, part) in self.sheets.iter_mut().zip(sheet_parts.iter()) {
             let sheet_file = sheet.file.as_mut().ok_or_else(|| {
                 state("Direct-streamed worksheet must be finalized with finish_file")
             })?;
@@ -579,8 +702,8 @@ impl WorkbookWriter {
                 false
             };
             if external {
-                let part = format!("xl/worksheets/_rels/sheet{}.xml.rels", index + 1);
-                start_part(&mut zip, &part, options.large_file(true))?;
+                let rel_part = crate::package::relationship_part(part);
+                start_part(&mut zip, &rel_part, options.large_file(true))?;
                 let maximum = live_maximum;
                 if let Some(base) = &sheet.relationships {
                     zip.write_all(&base[..base.len() - b"</Relationships>".len()])
@@ -614,19 +737,19 @@ impl WorkbookWriter {
                 }
             }
             if let Some(file) = &mut sheet.relationship_spool {
-                let part = format!("xl/worksheets/_rels/sheet{}.xml.rels", index + 1);
+                let rel_part = crate::package::relationship_part(part);
                 let size = file
                     .spool_len()
                     .map_err(|cause| io_error("Cannot inspect hyperlink spool", cause))?;
                 start_part(
                     &mut zip,
-                    &part,
+                    &rel_part,
                     options.large_file(sheet.live_events.is_some() || size >= u64::from(u32::MAX)),
                 )?;
                 file.rewind()
                     .map_err(|cause| io_error("Cannot rewind hyperlink relationships", cause))?;
                 io::copy(file, &mut zip).map_err(|cause| {
-                    io_error("Cannot package hyperlink relationships", cause).with_part(&part)
+                    io_error("Cannot package hyperlink relationships", cause).with_part(&rel_part)
                 })?;
             }
             if let Some(relationships) = &sheet.relationships
