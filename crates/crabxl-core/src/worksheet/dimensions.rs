@@ -21,10 +21,20 @@ impl Worksheet {
     }
     /// Update one row without copying unrelated dimension vectors or cells.
     pub fn set_row_dimension(&mut self, row: crate::RowDimension) -> Result<()> {
+        self.set_row_dimension_with_allowance(row, self.limits.max_bytes)
+    }
+    /// Update one row within both the worksheet and caller's retained allowance.
+    #[doc(hidden)]
+    pub fn set_row_dimension_with_allowance(
+        &mut self,
+        row: crate::RowDimension,
+        maximum: usize,
+    ) -> Result<()> {
         let other = self.charged.saturating_sub(self.dimensions.heap_bytes());
-        let result = self
-            .dimensions
-            .set_row(row, self.limits.max_bytes.saturating_sub(other));
+        let result = self.dimensions.set_row(
+            row,
+            maximum.min(self.limits.max_bytes).saturating_sub(other),
+        );
         self.charged = other.saturating_add(self.dimensions.heap_bytes());
         if result.is_ok() {
             self.dirty = true;

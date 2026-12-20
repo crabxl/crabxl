@@ -22,6 +22,37 @@ fn values(sheet: &Worksheet) -> Vec<(String, Value)> {
         .map(|cell| (cell.address.to_string(), cell.value.clone()))
         .collect()
 }
+
+#[test]
+fn external_charge_check_can_reject_a_cell_before_storage_grows() {
+    let mut sheet = Worksheet::new("Sheet", EditLimits::default()).unwrap();
+    let before = sheet.charged_bytes();
+    let cell = Cell {
+        address: address(0, 0),
+        value: Value::Integer(1),
+        style: StyleId::new(0),
+    };
+    let error = sheet
+        .set_with_charge_check(cell.clone(), |peak| {
+            assert!(peak > before + size_of::<Cell>());
+            Err(crabxl_core::Error::new(
+                ErrorKind::MemoryBudgetExceeded,
+                "Reader budget",
+            ))
+        })
+        .unwrap_err();
+    assert_eq!(error.message(), "Reader budget");
+    assert_eq!(sheet.charged_bytes(), before);
+    assert_eq!(sheet.row_extent(), 0);
+    assert!(sheet.is_empty());
+    sheet
+        .set_with_charge_check(cell, |peak| {
+            assert!(peak > before);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sheet.len(), 1);
+}
 #[test]
 fn structural_edit_tracking_distinguishes_cell_edits_and_failed_shifts() {
     let mut sheet = Worksheet::new("Data", EditLimits::default()).unwrap();

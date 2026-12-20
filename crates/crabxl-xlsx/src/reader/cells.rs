@@ -193,11 +193,10 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                     .saturating_add(capacity.saturating_mul(size_of::<Cell>()))
                     .saturating_add(payload)
                     <= self.limits.max_row_bytes
-                && let Some(buffer) = row.buffer()
             {
                 self.decoded_cells += count as u64;
                 self.row_payload_bytes = payload;
-                *buffer = parsed.cells;
+                row.take_cells(self, parsed.cells)?;
             } else {
                 let mut unresolved = parsed.unresolved.into_iter().peekable();
                 for (position, mut cell) in parsed.cells.into_iter().enumerate() {
@@ -486,7 +485,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 .with_cell(cell.address));
         }
         self.row_payload_bytes = payload;
-        row.push(cell)
+        row.push(self, cell)
     }
 
     pub(super) fn read_cell<const BOOLEAN: bool>(

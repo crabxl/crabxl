@@ -56,7 +56,44 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         if let Some(pool) = &mut self.aggregate {
             pool.retained_bytes = bytes;
         }
-        self.limit_string_cache()
+        let was_in_memory = self.parallel.is_some()
+            && self
+                .shared_strings
+                .as_ref()
+                .is_some_and(|strings| !strings.is_spooled());
+        self.limit_string_cache()?;
+        if was_in_memory
+            && self
+                .shared_strings
+                .as_ref()
+                .is_some_and(|strings| strings.is_spooled())
+            && let Some(pipeline) = &self.parallel
+        {
+            pipeline.withdraw_strings();
+        }
+        Ok(())
+    }
+    pub(super) fn refresh_worksheet_ceiling(&mut self) {
+        self.worksheet_ceiling = self.aggregate.as_ref().map_or(usize::MAX, |pool| {
+            let other = self
+                .shared_strings
+                .as_ref()
+                .map_or(0, |s| s.stats().managed_bytes)
+                .saturating_add(self.shared_formulas.stats().accounted_bytes)
+                .saturating_add(self.captured_metadata_bytes());
+            pool.pool_bytes.saturating_sub(other)
+        });
+    }
+    pub(super) fn check_worksheet_peak(&mut self, peak: usize) -> Result<()> {
+        // Reuse the allowance for a run of cells until it is exhausted or a decoder grows it elsewhere.
+        if peak > self.worksheet_ceiling {
+            self.refresh_worksheet_ceiling();
+            if peak > self.worksheet_ceiling {
+                self.set_aggregate_retained(peak)?;
+                self.refresh_worksheet_ceiling();
+            }
+        }
+        Ok(())
     }
     pub(super) fn limit_string_cache(&mut self) -> Result<()> {
         if let Some(pool) = &self.aggregate {
@@ -72,6 +109,9 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 } else {
                     strings.limit_managed_bytes(maximum)?;
                 }
+                if strings.is_spooled() {
+                    self.worksheet_ceiling = 0;
+                }
             }
         }
         Ok(())
@@ -84,8 +124,10 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         if let (Some(pool), crabxl_core::FormulaType::Shared { index, .. }) =
             (&self.aggregate, &metadata.kind)
         {
+            self.worksheet_ceiling = 0;
             let required = self.shared_formulas.required_bytes(index, expression.len());
-            let available = pool.available(required)?;
+            let metadata = self.captured_metadata_bytes();
+            let available = pool.available(required.saturating_add(metadata))?;
             if let Some(strings) = &mut self.shared_strings {
                 if let Some(policy) = self.shared_string_policy {
                     strings.limit_or_spill(policy, available)?;
@@ -98,7 +140,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 .as_ref()
                 .map_or(0, |strings| strings.stats().managed_bytes);
             self.shared_formulas.set_maximum(
-                pool.available(strings)?
+                pool.available(strings.saturating_add(metadata))?
                     .min(self.limits.max_formula_table_bytes),
             );
         }

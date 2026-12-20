@@ -829,6 +829,9 @@ impl SharedStrings {
     pub(crate) fn shares_values(&self) -> bool {
         self.share_values
     }
+    pub(crate) fn is_spooled(&self) -> bool {
+        self.disk.is_some()
+    }
     /// The in-memory table, for reading on other threads. None when it is on disk.
     pub(crate) fn table(&self) -> Option<StringTable> {
         if self.disk.is_some() {

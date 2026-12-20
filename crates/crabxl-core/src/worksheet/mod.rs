@@ -358,11 +358,22 @@ impl Worksheet {
     }
     /// Set one cell; budget failures leave the previous value unchanged.
     pub fn set(&mut self, cell: Cell) -> Result<()> {
+        self.set_with_charge_check(cell, |_| Ok(()))
+    }
+    /// Set one cell after checking its peak charge against an external budget.
+    #[doc(hidden)]
+    pub fn set_with_charge_check(
+        &mut self,
+        cell: Cell,
+        check: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<()> {
         let target = key(cell.address);
         if !self.merges.has_any() && self.cells.follows_tail(target) {
             let bytes = self.charged.saturating_add(charge(&cell));
             let (growth, work) = self.cells.tail_growth();
-            self.check(bytes.saturating_add(work.max(growth)), self.len() + 1)?;
+            let peak = bytes.saturating_add(work.max(growth));
+            self.check(peak, self.len() + 1)?;
+            check(peak)?;
             let storage = self.cells.storage_bytes();
             self.cells.insert_tail(target, cell);
             self.charged = bytes.saturating_add(self.cells.storage_bytes() - storage);
@@ -370,7 +381,8 @@ impl Worksheet {
             self.dirty = true;
             return Ok(());
         }
-        let (bytes, _) = self.plan_set(&cell)?;
+        let (bytes, peak) = self.plan_set(&cell)?;
+        check(peak)?;
         let storage = self.cells.storage_bytes();
         self.append_cursor = self.append_cursor.max(cell.address.row.get() + 1);
         self.cells.insert(key(cell.address), cell);

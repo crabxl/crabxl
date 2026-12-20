@@ -11,8 +11,12 @@ pub(super) trait RowSink {
     fn len(&self) -> usize;
     fn capacity(&self) -> usize;
     fn reserve(&mut self, capacity: usize) -> Result<()>;
-    fn push(&mut self, cell: Cell) -> Result<()>;
-    fn buffer(&mut self) -> Option<&mut Vec<Cell>>;
+    fn push<R: Read + Seek>(&mut self, rows: &mut Rows<'_, R>, cell: Cell) -> Result<()>;
+    fn take_cells<R: Read + Seek>(
+        &mut self,
+        rows: &mut Rows<'_, R>,
+        cells: Vec<Cell>,
+    ) -> Result<()>;
 }
 
 impl RowSink for Row {
@@ -35,12 +39,13 @@ impl RowSink for Row {
                 Error::caused_by(ErrorKind::LimitExceeded, "Cannot allocate row buffer", e)
             })
     }
-    fn push(&mut self, cell: Cell) -> Result<()> {
+    fn push<R: Read + Seek>(&mut self, _: &mut Rows<'_, R>, cell: Cell) -> Result<()> {
         self.cells.push(cell);
         Ok(())
     }
-    fn buffer(&mut self) -> Option<&mut Vec<Cell>> {
-        Some(&mut self.cells)
+    fn take_cells<R: Read + Seek>(&mut self, _: &mut Rows<'_, R>, cells: Vec<Cell>) -> Result<()> {
+        self.cells = cells;
+        Ok(())
     }
 }
 
@@ -48,6 +53,7 @@ struct WorksheetRow<'a> {
     sheet: &'a mut crabxl_core::Worksheet,
     len: usize,
     capacity: usize,
+    retained: usize,
 }
 
 impl RowSink for WorksheetRow<'_> {
@@ -65,13 +71,27 @@ impl RowSink for WorksheetRow<'_> {
         self.capacity = capacity;
         Ok(())
     }
-    fn push(&mut self, cell: Cell) -> Result<()> {
-        self.sheet.set(cell)?;
+    fn push<R: Read + Seek>(&mut self, rows: &mut Rows<'_, R>, cell: Cell) -> Result<()> {
+        let retained = self.retained;
+        self.sheet.set_with_charge_check(cell, |peak| {
+            rows.check_worksheet_peak(retained.saturating_add(peak))
+        })?;
+        if let Some(pool) = &mut rows.aggregate {
+            pool.retained_bytes = retained.saturating_add(self.sheet.charged_bytes());
+        }
         self.len += 1;
         Ok(())
     }
-    fn buffer(&mut self) -> Option<&mut Vec<Cell>> {
-        None
+    fn take_cells<R: Read + Seek>(
+        &mut self,
+        rows: &mut Rows<'_, R>,
+        cells: Vec<Cell>,
+    ) -> Result<()> {
+        self.capacity = cells.capacity();
+        for cell in cells {
+            self.push(rows, cell)?;
+        }
+        Ok(())
     }
 }
 
@@ -86,19 +106,40 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             sheet,
             len: 0,
             capacity: 0,
+            retained,
         };
         self.set_aggregate_retained(retained.saturating_add(row.sheet.charged_bytes()))?;
+        self.refresh_worksheet_ceiling();
         while self
             .read_row_impl(&mut row)
             .map_err(|error| error.with_part(self.xml.part()))?
         {
-            if let Some(dimension) = self.row_dimension() {
-                row.sheet.set_row_dimension(dimension.clone())?;
+            if let Some(dimension) = self.row_dimension().cloned() {
+                self.refresh_worksheet_ceiling();
+                let allowance = self.worksheet_ceiling.saturating_sub(retained);
+                if let Err(error) = row
+                    .sheet
+                    .set_row_dimension_with_allowance(dimension.clone(), allowance)
+                {
+                    let next_slot = row
+                        .sheet
+                        .charged_bytes()
+                        .saturating_add(size_of::<crabxl_core::RowDimension>());
+                    if error.kind() != ErrorKind::MemoryBudgetExceeded || next_slot <= allowance {
+                        return Err(error);
+                    }
+                    self.check_worksheet_peak(retained.saturating_add(next_slot))?;
+                    row.sheet.set_row_dimension_with_allowance(
+                        dimension,
+                        self.worksheet_ceiling.saturating_sub(retained),
+                    )?;
+                }
+                self.set_aggregate_retained(retained.saturating_add(row.sheet.charged_bytes()))?;
+                self.refresh_worksheet_ceiling();
             }
             if let Some(index) = self.last_row {
                 row.sheet.extend_row_extent(index.get() + 1)?;
             }
-            self.set_aggregate_retained(retained.saturating_add(row.sheet.charged_bytes()))?;
             row.clear();
             self.row_payload_bytes = 0;
         }
@@ -212,5 +253,56 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             batch.rows.push(row);
         }
         Ok((!batch.rows.is_empty()).then_some(batch))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crabxl_core::{DateEpoch, EditLimits, Worksheet};
+    use std::io::{Cursor, Write};
+
+    #[test]
+    fn direct_row_checks_a_formula_against_earlier_cell_storage()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("sheet.xml", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" si="0" ref="B1:B2">A1+1</f><v>2</v></c></row></sheetData></worksheet>"#)?;
+        let mut archive = zip::ZipArchive::new(zip.finish()?)?;
+        let input = archive.by_name("sheet.xml")?;
+        let mut rows = Rows::new(
+            BufReader::new(input),
+            "sheet.xml".into(),
+            ResourceLimits::default(),
+            ReadOptions::default(),
+            None,
+            None,
+            DateEpoch::Windows1900,
+        )?;
+        let mut sheet = Worksheet::new("Sheet", EditLimits::default())?;
+        let have = sheet.charged_bytes();
+        let mut probe = Worksheet::new("Sheet", EditLimits::default())?;
+        probe.set(Cell {
+            address: CellAddress::new(0, 0)?,
+            value: CellValue::Integer(1),
+            style: crabxl_core::StyleId::new(0),
+        })?;
+        let index = crabxl_core::SharedFormulaIndex::from(0);
+        let formula = rows.shared_formulas.required_bytes(&index, "A1+1".len());
+        let pool_bytes = probe.charged_bytes() + formula - 1;
+        assert!(pool_bytes - have >= formula);
+        rows.aggregate = Some(crate::aggregate::ReadPool {
+            fixed_bytes: 0,
+            pool_bytes,
+            retained_bytes: 0,
+        });
+        let error = rows
+            .read_into_worksheet(&mut sheet, 0)
+            .err()
+            .ok_or("joint cap")?;
+        assert_eq!(error.kind(), ErrorKind::MemoryBudgetExceeded);
+        assert_eq!(sheet.len(), 1);
+        assert_eq!(rows.shared_formula_stats().accounted_bytes, 0);
+        Ok(())
     }
 }
