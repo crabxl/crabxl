@@ -317,10 +317,30 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         Ok(originals)
     }
     /// Rename a stable source-backed identity without decoding unaffected sheets
-    /// or changing its original part. Rewrites formulas, defined names, charts,
-    /// pivot caches, conditional formats, data validations, and internal
-    /// hyperlinks that reference the renamed sheet.
+    /// or changing its original part. Rewrites formulas, defined names, charts, pivot caches,
+    /// conditional formats, data validations, and internal hyperlinks that
+    /// reference the renamed sheet.
     pub fn rename_sheet(&mut self, id: SheetId, name: impl Into<Box<str>>) -> Result<()> {
+        self.rename_sheet_inner(id, name, true)
+    }
+
+    /// Rename a sheet without rewriting formulas, defined names, or other
+    /// references that mention the old sheet name (matching openpyxl's
+    /// `Worksheet.title` assignment).
+    pub fn rename_sheet_without_rewriting(
+        &mut self,
+        id: SheetId,
+        name: impl Into<Box<str>>,
+    ) -> Result<()> {
+        self.rename_sheet_inner(id, name, false)
+    }
+
+    fn rename_sheet_inner(
+        &mut self,
+        id: SheetId,
+        name: impl Into<Box<str>>,
+        rewrite_references: bool,
+    ) -> Result<()> {
         let index = self
             .sheets
             .iter()
@@ -332,33 +352,43 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         if old_name.as_ref() == name.as_ref() {
             return Ok(());
         }
-        let sheet_edit = crabxl_core::SheetEdit::Rename {
+        let sheet_edit = rewrite_references.then(|| crabxl_core::SheetEdit::Rename {
             old_name,
             new_name: name.clone(),
-        };
+        });
         if self.editor.membership_is_dirty() {
             let planned = self.editor.prepare_membership_metadata()?;
             self.reserve_workbook_patch(planned)?;
-            let ref_plan = self.plan_sheet_edit(&sheet_edit, None)?;
+            let ref_plan = match sheet_edit.as_ref() {
+                Some(edit) => Some(self.plan_sheet_edit(edit, None)?),
+                None => None,
+            };
             if let Err(error) = self.bank.rename_sheet(id, name) {
                 self.rebalance()?;
                 return Err(error);
             }
             self.editor
                 .commit_active_view(self.active_view_index(), planned);
-            self.apply_sheet_edit(ref_plan)?;
+            if let Some(ref_plan) = ref_plan {
+                self.apply_sheet_edit(ref_plan)?;
+            }
             return self.rebalance();
         }
         let planned = self.editor.prepare_name(index, &name)?;
         self.reserve_workbook_patch(planned)?;
-        let ref_plan = self.plan_sheet_edit(&sheet_edit, None)?;
+        let ref_plan = match sheet_edit.as_ref() {
+            Some(edit) => Some(self.plan_sheet_edit(edit, None)?),
+            None => None,
+        };
         let patch_name = name.clone();
         if let Err(error) = self.bank.rename_sheet(id, name) {
             self.rebalance()?;
             return Err(error);
         }
         self.editor.commit_name(index, patch_name, planned);
-        self.apply_sheet_edit(ref_plan)?;
+        if let Some(ref_plan) = ref_plan {
+            self.apply_sheet_edit(ref_plan)?;
+        }
         self.rebalance()
     }
     /// Reorder a source sheet to a zero-based display position without decoding

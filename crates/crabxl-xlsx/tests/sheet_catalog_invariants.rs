@@ -503,3 +503,41 @@ fn sheet_delete_rewrites_refs_prunes_exclusive_slicers_and_guards_pivots() {
         )
         .unwrap();
 }
+
+#[test]
+fn rename_sheet_without_rewriting_leaves_formulas_and_defined_names_untouched() {
+    let source = package(base_workbook_with_slicers());
+    let mut wb = LoadedWorkbook::with_options(Cursor::new(source), LoadOptions::default()).unwrap();
+    let data_id = wb.sheet_id("Data").unwrap();
+    let mut wf = wb.workbook_features().unwrap().clone();
+    wf.defined_names.push(DefinedName {
+        name: "DataRange".into(),
+        value: "Data!$A$1:$A$2".into(),
+        ..Default::default()
+    });
+    wb.set_workbook_features(wf).unwrap();
+
+    wb.rename_sheet_without_rewriting(data_id, "Q1 Sales")
+        .unwrap();
+
+    let (saved, _) = wb
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap();
+    let mut reopened =
+        LoadedWorkbook::with_options(Cursor::new(saved.into_inner()), LoadOptions::default())
+            .unwrap();
+
+    assert!(reopened.sheet_id("Q1 Sales").is_some());
+    let summary_id = reopened.sheet_id("Summary").unwrap();
+    let a1 = reopened
+        .sheet(summary_id)
+        .unwrap()
+        .get(CellAddress::new(0, 0).unwrap())
+        .unwrap();
+    let CellValue::Formula(f) = &a1.value else {
+        panic!("expected formula in Summary!A1");
+    };
+    assert_eq!(f.expression(), "Data!A1+[1]Data!A1");
+    let names = &reopened.workbook_features().unwrap().defined_names;
+    assert_eq!(names[0].value.as_ref(), "Data!$A$1:$A$2");
+}
