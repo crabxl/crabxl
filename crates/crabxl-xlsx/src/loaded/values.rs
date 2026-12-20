@@ -13,9 +13,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             Err(values) => values,
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(row) = self.append_created_spooled(id, &values)? {
-            return Ok(row);
-        }
+        self.materialize_created_spool_by_id(id)?;
         if values.iter().any(|value| value.temporal_value().is_some()) {
             let created_ready = self.editor.styles_are_dirty()
                 && self.bank.style_catalog().is_some()
@@ -607,10 +605,28 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         Ok(Some(row))
     }
 
+    /// Append a row, streaming created row-order sheets into a bounded
+    /// compressed spool when eligible and falling back to [`Self::append`].
+    ///
+    /// Callers using this method must read cells through [`Self::sheet`] (not
+    /// `self.model().sheet(id)` directly) so any active spool is materialized
+    /// on first read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn append_spooled(&mut self, id: SheetId, values: Vec<CellValue>) -> Result<RowIndex> {
+        if let Some(row) = self.append_created_spooled(id, &values)? {
+            return Ok(row);
+        }
+        self.append(id, values)
+    }
+
     /// Stream one row directly into a created sheet's append-only compressed spool.
     /// Returns `Ok(None)` when the sheet is not eligible for spooling (source-backed,
     /// already materialized with cells/features, tight memory budget, or `wasm32`),
     /// so the caller can fall back to `append`.
+    ///
+    /// Callers using this method must read cells through [`Self::sheet`] (not
+    /// `self.model().sheet(id)` directly) so any active spool is materialized
+    /// on first read.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn append_row_with(
         &mut self,

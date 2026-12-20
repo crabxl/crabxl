@@ -214,6 +214,13 @@ impl<'a> Worksheet<'a> {
             .map(to_core)
             .collect::<Result<Vec<_>>>()?;
         let id = self.id;
+        #[cfg(not(target_arch = "wasm32"))]
+        let index = self
+            .book
+            .engine
+            .append_spooled(id, values)
+            .map_err(|error| self.context(error))?;
+        #[cfg(target_arch = "wasm32")]
         let index = self
             .book
             .engine

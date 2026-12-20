@@ -1,7 +1,7 @@
 //! Integration tests for created-sheet append-only spooling and lazy materialization.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use crabxl::features::{DefinedName, Hyperlink};
+use crabxl::features::{DefinedName, Hyperlink, Table};
 use crabxl::style::{Font, Style};
 use crabxl::{
     CellInput, Error, ErrorKind, ErrorValue, Formula, OpenOptions, SaveOptions, Temporal,
@@ -418,4 +418,107 @@ fn read_side_apis_materialize_or_answer_correctly_on_spooled_created_sheets() {
         assert_eq!(summary.value("A2").unwrap(), Value::from(60.0));
         assert_eq!(reopened.defined_names().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn read_after_append_and_table_headers_on_created_sheet_of_loaded_workbook() {
+    let mut seed = Workbook::new().unwrap();
+    {
+        let mut s = seed.add_worksheet("Existing").unwrap();
+        s.set_value("A1", "seed").unwrap();
+    }
+    let mut loaded = reopen(&mut seed);
+    {
+        let mut ws = loaded.add_worksheet("Added").unwrap();
+        ws.append_row_with(|row| {
+            row.text("a")?;
+            row.blank()?;
+            row.text("c")
+        })
+        .unwrap();
+        ws.append_row_with(|row| row.integer(20)).unwrap();
+
+        assert_eq!(ws.used_range().unwrap().unwrap().to_string(), "A1:C2");
+        assert_eq!(ws.value("C1").unwrap(), Value::Text("c".into()));
+        assert_eq!(ws.value("A2").unwrap(), Value::from(20_i64));
+    }
+
+    // Table over appended headers on a spooled created sheet
+    {
+        let mut ws = loaded.add_worksheet("Tbl").unwrap();
+        ws.append_row_with(|row| {
+            row.text("a")?;
+            row.text("b")
+        })
+        .unwrap();
+        ws.append_row_with(|row| {
+            row.integer(1)?;
+            row.integer(2)
+        })
+        .unwrap();
+        ws.add_table(Table::new("T1", "A1:B2").unwrap()).unwrap();
+    }
+    let mut saved = std::io::Cursor::new(Vec::new());
+    loaded
+        .write_to(&mut saved, &SaveOptions::default())
+        .unwrap();
+    saved.set_position(0);
+    {
+        let mut archive = zip::ZipArchive::new(&mut saved).unwrap();
+        let mut table_xml = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("xl/tables/table1.xml").unwrap(),
+            &mut table_xml,
+        )
+        .unwrap();
+        assert!(table_xml.contains(r#"name="a""#), "table xml: {table_xml}");
+        assert!(table_xml.contains(r#"name="b""#), "table xml: {table_xml}");
+    }
+    saved.set_position(0);
+    let mut reopened = Workbook::from_reader(saved, &OpenOptions::default()).unwrap();
+    let mut tbl_ws = reopened.worksheet("Tbl").unwrap();
+    let tables = tbl_ws.tables().unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].name(), "T1");
+    assert_eq!(tbl_ws.value("A1").unwrap(), Value::Text("a".into()));
+    assert_eq!(tbl_ws.value("B1").unwrap(), Value::Text("b".into()));
+}
+
+#[test]
+fn loaded_workbook_append_keeps_created_sheet_materialized_for_model_reads() {
+    use crabxl_core::{CellAddress, CellValue};
+    use crabxl_xlsx::{LoadOptions, LoadedWorkbook};
+
+    let mut seed = Workbook::new().unwrap();
+    {
+        let mut s = seed.add_worksheet("Existing").unwrap();
+        s.set_value("A1", "seed").unwrap();
+    }
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    seed.write_to(&mut bytes, &SaveOptions::default()).unwrap();
+    bytes.set_position(0);
+
+    let mut loaded = LoadedWorkbook::with_options(bytes, LoadOptions::default()).unwrap();
+    let id = loaded.create_sheet("Created").unwrap();
+    loaded
+        .append(
+            id,
+            vec![CellValue::text("a"), CellValue::Empty, CellValue::text("c")],
+        )
+        .unwrap();
+    loaded.append(id, vec![CellValue::Integer(20)]).unwrap();
+
+    // Direct model().sheet(id) reads (used by crabxl.openpyxl full mode) must
+    // immediately observe appended cells without requiring an intermediate edit.
+    assert!(loaded.is_materialized(id));
+    let sheet = loaded.model().sheet(id).unwrap();
+    assert_eq!(sheet.row_extent(), 2);
+    assert_eq!(
+        sheet.get(CellAddress::new(0, 2).unwrap()).map(|c| &c.value),
+        Some(&CellValue::text("c"))
+    );
+    assert_eq!(
+        sheet.get(CellAddress::new(1, 0).unwrap()).map(|c| &c.value),
+        Some(&CellValue::Integer(20))
+    );
 }
