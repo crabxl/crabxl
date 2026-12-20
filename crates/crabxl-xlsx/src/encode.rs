@@ -64,10 +64,13 @@ impl StyleContext<'_> {
     }
     #[inline]
     fn is_registry_default_plain(&self) -> bool {
-        let Self::Registry { registry, .. } = self else {
-            return false;
+        let catalog = match self {
+            Self::Registry { registry, .. } => registry.catalog(),
+            Self::Canonical(catalog) => catalog,
+            Self::Catalog(Some(catalog)) => catalog,
+            Self::Catalog(None) => return true,
+            Self::Appearance(_) => return false,
         };
-        let catalog = registry.catalog();
         match catalog.cell_format(crabxl_core::StyleId::new(0)) {
             None => true,
             Some(format) if format.number_format_id == 0 => true,

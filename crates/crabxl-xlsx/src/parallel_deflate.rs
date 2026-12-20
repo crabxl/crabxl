@@ -423,6 +423,28 @@ impl DeflateSpool {
     pub(crate) fn capacity(&self) -> usize {
         self.output.capacity() + self.in_buf.capacity() + self.scratch.capacity()
     }
+    pub(crate) fn level(&self) -> u8 {
+        self.level
+    }
+    pub(crate) fn size(&self) -> u64 {
+        self.size
+    }
+    pub(crate) fn take_in_buf(&mut self, min_spare: usize) -> io::Result<Vec<u8>> {
+        if self.in_buf.capacity() - self.in_buf.len() < min_spare {
+            self.flush_in_buf()?;
+        }
+        Ok(std::mem::take(&mut self.in_buf))
+    }
+    pub(crate) fn restore_in_buf(&mut self, buf: Vec<u8>) {
+        self.in_buf = buf;
+    }
+    pub(crate) fn commit_in_buf_bytes(&mut self, added: u64) -> io::Result<()> {
+        self.size = self.size.saturating_add(added);
+        if self.in_buf.len() >= Self::IN_CHUNK {
+            self.flush_in_buf()?;
+        }
+        Ok(())
+    }
     pub(crate) fn into_file(self) -> crate::spool::NamedSpool {
         self.output.into_file()
     }
@@ -463,7 +485,14 @@ impl DeflateSpool {
         }
     }
     /// Finalize the one-entry ZIP and return `(file, optional_in_memory_zip, level)`.
-    pub(crate) fn finish(mut self) -> io::Result<(crate::spool::NamedSpool, Option<Vec<u8>>, u8)> {
+    pub(crate) fn finish(self) -> io::Result<(crate::spool::NamedSpool, Option<Vec<u8>>, u8)> {
+        let (file, memory, level, _) = self.finish_with_size()?;
+        Ok((file, memory, level))
+    }
+    /// Finalize the one-entry ZIP and return `(file, optional_in_memory_zip, level, uncompressed_size)`.
+    pub(crate) fn finish_with_size(
+        mut self,
+    ) -> io::Result<(crate::spool::NamedSpool, Option<Vec<u8>>, u8, u64)> {
         self.flush_in_buf()?;
         self.pump(&[], flate2::FlushCompress::Finish)?;
         if !self.scratch.is_empty() {
@@ -474,13 +503,14 @@ impl DeflateSpool {
         let crc = self.crc.finalize();
         let central = central_directory(crc, compressed, self.size, self.header);
         let header_bytes = local_header(crc, compressed, self.size);
+        let uncompressed = self.size;
         match self.output {
             DeflateBacking::Memory {
                 mut bytes, file, ..
             } => {
                 bytes[..header_bytes.len()].copy_from_slice(&header_bytes);
                 bytes.extend_from_slice(&central);
-                Ok((file, Some(bytes), self.level))
+                Ok((file, Some(bytes), self.level, uncompressed))
             }
             DeflateBacking::File(mut output) => {
                 output.write_all(&central)?;
@@ -490,7 +520,7 @@ impl DeflateSpool {
                     .map_err(io::IntoInnerError::into_error)?;
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(&header_bytes)?;
-                Ok((file, None, self.level))
+                Ok((file, None, self.level, uncompressed))
             }
             DeflateBacking::Transitioning => Err(io::Error::other("Deflate spool is unavailable")),
         }

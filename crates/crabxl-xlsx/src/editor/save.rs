@@ -12,7 +12,17 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         output: W,
         options: SaveOptions,
     ) -> Result<(W, SaveStats)> {
-        self.save_with_models(output, options, None, 0, false)
+        #[cfg(not(target_arch = "wasm32"))]
+        let empty = std::collections::HashMap::new();
+        self.save_with_models(
+            output,
+            options,
+            None,
+            0,
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            &empty,
+        )
     }
     pub(crate) fn save_with_models<W: Write + Seek>(
         &mut self,
@@ -21,6 +31,10 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         bank: Option<&crabxl_core::Workbook>,
         extra_retained: usize,
         data_only: bool,
+        #[cfg(not(target_arch = "wasm32"))] created_spools: &std::collections::HashMap<
+            crabxl_core::SheetId,
+            &crate::loaded::created_spool::CreatedSheetSpool,
+        >,
     ) -> Result<(W, SaveStats)> {
         crate::loss::with_policy(self.options.data_loss, || {
             self.check_rewritten_metadata()?;
@@ -34,6 +48,8 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 bank,
                 extra_retained,
                 data_only,
+                #[cfg(not(target_arch = "wasm32"))]
+                created_spools,
             )?;
             let output = zip.finish_writer()?;
             Ok((output, stats))
@@ -47,6 +63,10 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         bank: Option<&crabxl_core::Workbook>,
         extra_retained: usize,
         data_only: bool,
+        created_spools: &std::collections::HashMap<
+            crabxl_core::SheetId,
+            &crate::loaded::created_spool::CreatedSheetSpool,
+        >,
     ) -> Result<SaveStats> {
         crate::loss::with_policy(self.options.data_loss, || {
             self.check_rewritten_metadata()?;
@@ -67,6 +87,7 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 bank,
                 extra_retained,
                 data_only,
+                created_spools,
             )?;
             zip.finish_path()?;
             Ok(stats)
@@ -143,6 +164,10 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         bank: Option<&crabxl_core::Workbook>,
         extra_retained: usize,
         data_only: bool,
+        #[cfg(not(target_arch = "wasm32"))] created_spools: &std::collections::HashMap<
+            crabxl_core::SheetId,
+            &crate::loaded::created_spool::CreatedSheetSpool,
+        >,
     ) -> Result<(SaveZip<W>, SaveStats)> {
         if (!self.model_patches.is_empty() || self.membership.is_some()) && bank.is_none() {
             return Err(invalid(
@@ -935,11 +960,47 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         }
         if let Some((membership, bank)) = membership {
             for created in membership.created.values() {
-                let sheet = bank.sheet(
-                    created
-                        .bank_id
-                        .ok_or_else(|| invalid("Created sheet has no model identity"))?,
-                )?;
+                let bank_id = created
+                    .bank_id
+                    .ok_or_else(|| invalid("Created sheet has no model identity"))?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if created.kind == SheetKind::Worksheet
+                    && created.template.is_none()
+                    && !feature_plans.contains_key(created.part.as_str())
+                    && let Some(spool) = created_spools.get(&bank_id)
+                {
+                    let (archive, bytes) = spool.finalized_archive()?;
+                    if bytes > self.options.resources.max_part_bytes {
+                        return Err(limit("Created worksheet exceeds part byte limit")
+                            .with_part(&created.part));
+                    }
+                    match archive {
+                        crate::loaded::created_spool::CreatedSpoolArchive::Memory(buf) => {
+                            let mut source =
+                                zip::ZipArchive::new(io::Cursor::new(buf)).map_err(|error| {
+                                    zip_error("Cannot open created worksheet spool", error)
+                                })?;
+                            zip.raw_copy_renamed(&mut source, 0, &created.part)?;
+                        }
+                        crate::loaded::created_spool::CreatedSpoolArchive::File(file) => {
+                            let reopened = file.reopen().map_err(|error| {
+                                io_error("Cannot reopen created worksheet spool", error)
+                            })?;
+                            let mut source = zip::ZipArchive::new(reopened).map_err(|error| {
+                                zip_error("Cannot open created worksheet spool", error)
+                            })?;
+                            zip.raw_copy_renamed(&mut source, 0, &created.part)?;
+                        }
+                    }
+                    total += u128::from(bytes);
+                    if total > u128::from(self.options.resources.max_total_uncompressed_bytes) {
+                        return Err(limit("Created package uncompressed byte limit exceeded"));
+                    }
+                    stats.created_parts += 1;
+                    stats.rewritten_xml_bytes += bytes;
+                    continue;
+                }
+                let sheet = bank.sheet(bank_id)?;
                 // Large created worksheets compress on several threads, like
                 // rewritten ones; about 16 XML bytes per cell sizes the part.
                 let mut packed = if created.kind == SheetKind::ChartSheet {
@@ -1107,7 +1168,8 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     pub fn save_path(&mut self, path: impl AsRef<Path>, options: SaveOptions) -> Result<SaveStats> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.save_with_models_path(path, options, None, 0, false)
+            let empty = std::collections::HashMap::new();
+            self.save_with_models_path(path, options, None, 0, false, &empty)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1208,12 +1270,37 @@ impl<W: Write + Seek> SaveZip<W> {
         index: usize,
         name: &str,
     ) -> Result<()> {
+        self.raw_copy_impl(archive, index, name, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn raw_copy_renamed<R: Read + Seek>(
+        &mut self,
+        archive: &mut zip::ZipArchive<R>,
+        index: usize,
+        name: &str,
+    ) -> Result<()> {
+        self.raw_copy_impl(archive, index, name, true)
+    }
+
+    fn raw_copy_impl<R: Read + Seek>(
+        &mut self,
+        archive: &mut zip::ZipArchive<R>,
+        index: usize,
+        name: &str,
+        rename: bool,
+    ) -> Result<()> {
         match self {
             Self::Zip(zip) => {
                 let file = archive
                     .by_index(index)
                     .map_err(|error| zip_error("Cannot reopen original part", error))?;
-                zip.raw_copy_file(file).map_err(|error| {
+                let result = if rename {
+                    zip.raw_copy_file_rename(file, name)
+                } else {
+                    zip.raw_copy_file(file)
+                };
+                result.map_err(|error| {
                     zip_error("Cannot copy original compressed part", error).with_part(name)
                 })
             }

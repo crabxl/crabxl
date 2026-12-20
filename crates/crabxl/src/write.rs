@@ -273,14 +273,51 @@ impl Writer {
     }
 }
 
+enum RowSink<'a, 'b> {
+    Cells(&'a mut crabxl_xlsx::RowCells<'b>),
+    Values(&'a mut Vec<crabxl_core::CellValue>),
+}
+
 /// Writes the cells of one row, in column order, for
-/// [`WorksheetWriter::append_row_with`]. Each call fills the next column.
+/// [`WorksheetWriter::append_row_with`] and
+/// [`crate::Worksheet::append_row_with`]. Each call fills the next column.
 pub struct RowWriter<'a, 'b> {
-    cells: &'a mut crabxl_xlsx::RowCells<'b>,
+    sink: RowSink<'a, 'b>,
     row: u32,
     column: u32,
     dates: &'a [Option<StyleId>; 4],
     missing: &'a mut Option<DateKind>,
+}
+
+impl<'a, 'b> RowWriter<'a, 'b> {
+    pub(crate) fn from_cells(
+        cells: &'a mut crabxl_xlsx::RowCells<'b>,
+        row: u32,
+        dates: &'a [Option<StyleId>; 4],
+        missing: &'a mut Option<DateKind>,
+    ) -> Self {
+        Self {
+            sink: RowSink::Cells(cells),
+            row,
+            column: 0,
+            dates,
+            missing,
+        }
+    }
+    pub(crate) fn from_values(
+        values: &'a mut Vec<crabxl_core::CellValue>,
+        row: u32,
+        dates: &'a [Option<StyleId>; 4],
+        missing: &'a mut Option<DateKind>,
+    ) -> Self {
+        Self {
+            sink: RowSink::Values(values),
+            row,
+            column: 0,
+            dates,
+            missing,
+        }
+    }
 }
 
 impl RowWriter<'_, '_> {
@@ -299,15 +336,25 @@ impl RowWriter<'_, '_> {
     /// Leave the next cell empty.
     pub fn blank(&mut self) -> Result<()> {
         // An empty cell, as `append_row` writes, so the row's extent is the same.
-        let written = self
-            .cells
-            .value(&crabxl_core::CellValue::Empty, StyleId::new(0));
+        let written = match &mut self.sink {
+            RowSink::Cells(cells) => cells.value(&crabxl_core::CellValue::Empty, StyleId::new(0)),
+            RowSink::Values(values) => {
+                values.push(crabxl_core::CellValue::Empty);
+                Ok(())
+            }
+        };
         self.next(written)
     }
     /// Write an integer.
     #[inline]
     pub fn integer(&mut self, value: i64) -> Result<()> {
-        let written = self.cells.integer(value);
+        let written = match &mut self.sink {
+            RowSink::Cells(cells) => cells.integer(value),
+            RowSink::Values(values) => {
+                values.push(crabxl_core::CellValue::Integer(value));
+                Ok(())
+            }
+        };
         self.next(written)
     }
     /// Write a number. NaN and infinity are rejected because XLSX cannot
@@ -320,13 +367,25 @@ impl RowWriter<'_, '_> {
                 "XLSX cannot store NaN or infinity",
             )));
         }
-        let written = self.cells.number(value);
+        let written = match &mut self.sink {
+            RowSink::Cells(cells) => cells.number(value),
+            RowSink::Values(values) => {
+                values.push(crabxl_core::CellValue::Number(value));
+                Ok(())
+            }
+        };
         self.next(written)
     }
     /// Write `TRUE` or `FALSE`.
     #[inline]
     pub fn boolean(&mut self, value: bool) -> Result<()> {
-        let written = self.cells.boolean(value);
+        let written = match &mut self.sink {
+            RowSink::Cells(cells) => cells.boolean(value),
+            RowSink::Values(values) => {
+                values.push(crabxl_core::CellValue::Boolean(value));
+                Ok(())
+            }
+        };
         self.next(written)
     }
     /// Write text of at most 32,767 characters.
@@ -339,21 +398,35 @@ impl RowWriter<'_, '_> {
                 "A cell holds at most 32,767 characters",
             )));
         }
-        let written = self.cells.text(value);
+        let written = match &mut self.sink {
+            RowSink::Cells(cells) => cells.text(value),
+            RowSink::Values(values) => {
+                values.push(crabxl_core::CellValue::text(value));
+                Ok(())
+            }
+        };
         self.next(written)
     }
     /// Write a date or time with the default number format of its kind.
     #[inline]
     pub fn temporal(&mut self, value: &Temporal) -> Result<()> {
-        let kind = value.0.kind();
-        let Some(id) = self.dates[kind as usize] else {
-            *self.missing = Some(kind);
-            return Err(Error::new(
-                ErrorKind::InvalidState,
-                "The date style is not registered yet",
-            ));
+        let written = match &mut self.sink {
+            RowSink::Cells(cells) => {
+                let kind = value.0.kind();
+                let Some(id) = self.dates[kind as usize] else {
+                    *self.missing = Some(kind);
+                    return Err(Error::new(
+                        ErrorKind::InvalidState,
+                        "The date style is not registered yet",
+                    ));
+                };
+                cells.date(&value.0, id)
+            }
+            RowSink::Values(values) => {
+                values.push(crabxl_core::CellValue::DateTime(Box::new(value.0)));
+                Ok(())
+            }
         };
-        let written = self.cells.date(&value.0, id);
         self.next(written)
     }
     /// Write any cell input, such as a formula or an error value.
@@ -363,7 +436,13 @@ impl RowWriter<'_, '_> {
             CellInput::Value(Value::Temporal(value)) => self.temporal(&value),
             input => {
                 let value = to_core(input).map_err(|error| self.invalid(error))?;
-                let written = self.cells.value(&value, StyleId::new(0));
+                let written = match &mut self.sink {
+                    RowSink::Cells(cells) => cells.value(&value, StyleId::new(0)),
+                    RowSink::Values(values) => {
+                        values.push(value);
+                        Ok(())
+                    }
+                };
                 self.next(written)
             }
         }
@@ -462,13 +541,12 @@ impl WorksheetWriter<'_> {
             let writer = &mut *self.writer;
             let dates = &writer.plain_dates;
             let written = writer.inner.write_row_with(row, |cells| {
-                let written = f(&mut RowWriter {
+                let written = f(&mut RowWriter::from_cells(
                     cells,
-                    row: index,
-                    column: 0,
+                    index,
                     dates,
-                    missing: &mut missing,
-                });
+                    &mut missing,
+                ));
                 // A caller that recovered from the missing style must not
                 // commit the row without its date.
                 match missing {

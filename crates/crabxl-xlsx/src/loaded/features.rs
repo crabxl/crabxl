@@ -127,6 +127,8 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             let name = self.editor.book.sheets()[original].name().to_owned();
             self.editor.set_sheet_views(&name, views)?;
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.materialize_created_spool(index)?;
             crate::worksheet_view::validate(&views)?;
             self.bank.sheet_mut(id)?.set_sheet_views(Some(views))?;
         }
@@ -162,6 +164,8 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             let name = self.editor.book.sheets()[original].name().to_owned();
             self.editor.set_print_settings(&name, settings)?;
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.materialize_created_spool(index)?;
             self.bank
                 .sheet_mut(id)?
                 .set_print_settings(Some(settings))?;

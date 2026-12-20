@@ -2,6 +2,8 @@
 #[cfg(feature = "calc")]
 mod calc;
 mod catalog;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod created_spool;
 mod dimensions;
 mod features;
 mod hyperlink_values;
@@ -80,6 +82,8 @@ struct SourceSheet {
     /// `Some(None)` means the sheet has merges and appends load the model.
     append_scan: Option<Option<u32>>,
     features: Option<Box<FeatureState<crabxl_core::SheetFeatures>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    created_spool: Option<created_spool::CreatedSheetSpool>,
 }
 /// Source and current features; save writes `current` when it differs.
 struct FeatureState<T> {
@@ -219,6 +223,8 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 hyperlink_values_dirty: false,
                 append_scan: None,
                 features: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                created_spool: None,
             });
         }
         bank.set_active_view_index(reader.active_view_index());
@@ -402,6 +408,11 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             ));
         }
         if !self.sheets[index].loaded {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.sheets[index].created_spool.is_some() {
+                self.materialize_created_spool(index)?;
+                return self.bank.sheet(id);
+            }
             self.sheets[index].hyperlinks_requested |= self.options.bind_hyperlink_values;
             self.rebalance()?;
             let maximum = self
@@ -637,13 +648,34 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
     ) -> Result<(W, SaveStats)> {
         self.prepare_hyperlink_values_for_save()?;
         self.prepare_features_for_save()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.prepare_created_spools_for_save(options)?;
+        let mapping_bytes = self.mapping_bytes();
+        #[cfg(not(target_arch = "wasm32"))]
+        let created_spools: std::collections::HashMap<
+            SheetId,
+            &created_spool::CreatedSheetSpool,
+        > = self
+            .sheets
+            .iter()
+            .filter_map(|source| {
+                source
+                    .created_spool
+                    .as_ref()
+                    .map(|spool| (source.id, spool))
+            })
+            .collect();
         let result = self.editor.save_with_models(
             output,
             options,
             Some(&self.bank),
-            self.mapping_bytes(),
+            mapping_bytes,
             self.options.read.data_only,
+            #[cfg(not(target_arch = "wasm32"))]
+            &created_spools,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(created_spools);
         self.editor.keep_model_caches = false;
         let result = result?;
         self.bank
@@ -658,13 +690,30 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         {
             self.prepare_hyperlink_values_for_save()?;
             self.prepare_features_for_save()?;
+            self.prepare_created_spools_for_save(options)?;
+            let mapping_bytes = self.mapping_bytes();
+            let created_spools: std::collections::HashMap<
+                SheetId,
+                &created_spool::CreatedSheetSpool,
+            > = self
+                .sheets
+                .iter()
+                .filter_map(|source| {
+                    source
+                        .created_spool
+                        .as_ref()
+                        .map(|spool| (source.id, spool))
+                })
+                .collect();
             let result = self.editor.save_with_models_path(
                 path,
                 options,
                 Some(&self.bank),
-                self.mapping_bytes(),
+                mapping_bytes,
                 self.options.read.data_only,
+                &created_spools,
             );
+            drop(created_spools);
             self.editor.keep_model_caches = false;
             let stats = result?;
             self.bank
@@ -675,6 +724,95 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         {
             crate::write_atomically(path, |file| Ok(self.save(file, options)?.1))
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn materialize_created_spool(&mut self, index: usize) -> Result<()> {
+        let Some(spool) = self.sheets[index].created_spool.take() else {
+            return Ok(());
+        };
+        let id = self.sheets[index].id;
+        let mut incoming = Worksheet::new(
+            self.bank.sheet(id)?.name(),
+            EditLimits {
+                max_bytes: self
+                    .options
+                    .workbook
+                    .sheet
+                    .max_bytes
+                    .min(self.options.resources.max_materialized_bytes),
+                max_cells: self.options.workbook.sheet.max_cells.min(
+                    self.options
+                        .workbook
+                        .max_cells
+                        .saturating_sub(self.bank.cell_count()),
+                ),
+            },
+        )?;
+        incoming.set_visibility(self.bank.sheet(id)?.visibility());
+        let mut read_options = self.options.read.clone();
+        read_options.cell_metadata_policy =
+            crabxl_core::CellMetadataReadPolicy::RetainAllReferences;
+        spool.materialize_into(
+            &mut incoming,
+            self.bank.style_catalog(),
+            self.options.resources,
+            read_options,
+            self.bank.epoch(),
+        )?;
+        self.bank.replace_sheet(id, incoming)?;
+        self.sheets[index].loaded = true;
+        self.rebalance()?;
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn materialize_created_spool_by_id(&mut self, id: SheetId) -> Result<()> {
+        if let Some(index) = self
+            .sheets
+            .iter()
+            .position(|sheet| sheet.id == id && sheet.created_spool.is_some())
+        {
+            self.materialize_created_spool(index)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_created_spools_for_save(&mut self, options: SaveOptions) -> Result<()> {
+        let target_level = options
+            .compression_level
+            .unwrap_or(crate::writer::DEFAULT_COMPRESSION_LEVEL);
+        let iso_dates = self.editor.iso_dates();
+        let data_only = self.options.read.data_only;
+        let mut to_materialize = Vec::new();
+        for (index, source) in self.sheets.iter_mut().enumerate() {
+            let Some(spool) = source.created_spool.as_mut() else {
+                continue;
+            };
+            let id = source.id;
+            let sheet = self.bank.sheet(id)?;
+            let eligible = spool.level() == target_level
+                && !data_only
+                && !iso_dates
+                && source
+                    .features
+                    .as_ref()
+                    .is_none_or(|state| state.current == state.source)
+                && sheet.hyperlinks().is_empty()
+                && sheet.merged_ranges().ranges().is_empty()
+                && sheet.dimensions().rows().is_empty()
+                && sheet.dimensions().columns().is_empty()
+                && sheet.sheet_views().is_none()
+                && sheet.print_settings().is_none()
+                && spool.uncompressed() <= self.options.resources.max_part_bytes;
+            if eligible {
+                spool.finalize()?;
+            } else {
+                to_materialize.push(index);
+            }
+        }
+        for index in to_materialize {
+            self.materialize_created_spool(index)?;
+        }
+        Ok(())
     }
     /// Release all loaded models and source caches, returning the caller's
     /// original seekable source without closing a caller-owned borrowed handle.

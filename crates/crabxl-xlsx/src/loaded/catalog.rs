@@ -68,6 +68,8 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
     ) -> Result<SheetId> {
         crate::encode::validate_catalog_name(&name)?;
         let template = if let Some(id) = source {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.materialize_created_spool_by_id(id)?;
             let maximum = self
                 .allowance
                 .retained_data_bytes
@@ -223,6 +225,8 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                     current,
                 })
             }),
+            #[cfg(not(target_arch = "wasm32"))]
+            created_spool: None,
         });
         self.editor.commit_create(plan, id);
         if let Some(source) = source {

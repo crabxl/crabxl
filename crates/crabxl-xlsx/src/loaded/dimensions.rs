@@ -80,6 +80,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .ok_or_else(|| Error::new(ErrorKind::SheetNotFound, "Unknown loaded sheet identity"))?;
         if source.original.is_none() || self.editor.model_is_dirty(&source.name) {
             let created = source.original.is_none();
+            #[cfg(not(target_arch = "wasm32"))]
+            if created {
+                self.materialize_created_spool_by_id(id)?;
+            }
             let result = edit(&mut self.bank.sheet_mut(id)?);
             if result.is_ok() && created {
                 self.editor.created_values_dirty(id);

@@ -12,6 +12,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             Ok(row) => return Ok(row),
             Err(values) => values,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(row) = self.append_created_spooled(id, &values)? {
+            return Ok(row);
+        }
         if values.iter().any(|value| value.temporal_value().is_some()) {
             let created_ready = self.editor.styles_are_dirty()
                 && self.bank.style_catalog().is_some()
@@ -21,7 +25,16 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                     .iter()
                     .find(|source| source.id == id)
                     .is_some_and(|source| {
-                        source.kind == crate::SheetKind::Worksheet && source.original.is_none()
+                        source.kind == crate::SheetKind::Worksheet && source.original.is_none() && {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                source.created_spool.is_none()
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                true
+                            }
+                        }
                     });
             if created_ready {
                 let row = self.bank.sheet_mut(id)?.append(values)?;
@@ -306,6 +319,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .find(|sheet| sheet.id == id)
             .ok_or_else(|| Error::new(ErrorKind::SheetNotFound, "Unknown loaded sheet identity"))?;
         if source.original.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if source.created_spool.is_some() {
+                self.materialize_created_spool_by_id(id)?;
+            }
             self.editor.validate_created_value(address, &value)?;
             if !insert_missing && self.bank.sheet(id)?.get(address).is_none() {
                 return Err(Error::new(
@@ -401,5 +418,248 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             self.editor.commit_value(plan, value, insert_missing);
         }
         self.rebalance()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_created_spool(&mut self, id: SheetId) -> Result<Option<usize>> {
+        let min_budget = self
+            .allowance
+            .retained_data_bytes
+            .min(self.options.workbook.max_bytes)
+            .min(self.options.workbook.sheet.max_bytes);
+        // Tight memory budgets must stay on CellStore so byte limits reject deterministically.
+        if min_budget < 4 * 1024 * 1024
+            || self.editor.book.has_shared_strings()
+            || self.editor.iso_dates()
+        {
+            return Ok(None);
+        }
+        let Some(index) = self.sheets.iter().position(|sheet| sheet.id == id) else {
+            return Err(Error::new(
+                ErrorKind::SheetNotFound,
+                "Unknown loaded sheet identity",
+            ));
+        };
+        let source = &self.sheets[index];
+        if source.original.is_some()
+            || source.kind != crate::SheetKind::Worksheet
+            || source
+                .features
+                .as_ref()
+                .is_some_and(|state| state.current != state.source)
+        {
+            return Ok(None);
+        }
+        if let Some(spool) = source.created_spool.as_ref() {
+            if spool.is_open() {
+                return Ok(Some(index));
+            }
+            self.materialize_created_spool(index)?;
+            return Ok(None);
+        }
+        if !source.loaded {
+            return Ok(None);
+        }
+        let sheet = self.bank.sheet(id)?;
+        if !sheet.is_empty()
+            || sheet.row_extent() != 0
+            || !sheet.merged_ranges().ranges().is_empty()
+            || !sheet.dimensions().rows().is_empty()
+            || !sheet.dimensions().columns().is_empty()
+            || sheet.sheet_views().is_some()
+            || sheet.print_settings().is_some()
+            || !sheet.hyperlinks().is_empty()
+        {
+            return Ok(None);
+        }
+        let spool = created_spool::CreatedSheetSpool::start(None)?;
+        self.sheets[index].created_spool = Some(spool);
+        self.sheets[index].loaded = false;
+        Ok(Some(index))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn register_created_spool_temporal_style(
+        &mut self,
+        index: usize,
+        kind: crabxl_core::DateKind,
+    ) -> Result<crabxl_core::StyleId> {
+        if let Some(id) = self.sheets[index]
+            .created_spool
+            .as_ref()
+            .and_then(|spool| spool.date_styles()[kind as usize])
+        {
+            return Ok(id);
+        }
+        if !self.editor.styles_are_dirty() || self.bank.style_catalog().is_none() {
+            self.prepare_style_edit()?;
+        }
+        let style_id = self.bank.register_style(crabxl_core::CellStyle {
+            number_format: kind.default_number_format().into(),
+            ..Default::default()
+        })?;
+        self.editor.styles_changed();
+        if let Some(spool) = self.sheets[index].created_spool.as_mut() {
+            spool.set_date_style(kind, style_id);
+        }
+        Ok(style_id)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append_created_spooled(
+        &mut self,
+        id: SheetId,
+        values: &[CellValue],
+    ) -> Result<Option<RowIndex>> {
+        if values.is_empty()
+            || values.iter().any(|value| {
+                !matches!(
+                    value,
+                    CellValue::Empty
+                        | CellValue::Integer(_)
+                        | CellValue::Number(_)
+                        | CellValue::Boolean(_)
+                        | CellValue::Text(_)
+                        | CellValue::DateTime(_)
+                        | CellValue::Error(_)
+                )
+            })
+        {
+            self.materialize_created_spool_by_id(id)?;
+            return Ok(None);
+        }
+        let Some(index) = self.ensure_created_spool(id)? else {
+            return Ok(None);
+        };
+        for value in values {
+            if let CellValue::DateTime(dt) = value {
+                let kind = dt.kind();
+                let missing = self.sheets[index]
+                    .created_spool
+                    .as_ref()
+                    .is_none_or(|spool| spool.date_styles()[kind as usize].is_none());
+                if missing {
+                    self.register_created_spool_temporal_style(index, kind)?;
+                }
+            }
+        }
+        let epoch = self.bank.epoch();
+        let encoding = crate::encode::ValueEncoding {
+            epoch,
+            iso_dates: false,
+            non_finite: crate::NonFiniteWritePolicy::Reject,
+            formula_attributes: crate::FormulaWritePolicy::default(),
+            date_styles: crabxl_core::TemporalStyleIds {
+                date: crabxl_core::StyleId::new(0),
+                datetime: crabxl_core::StyleId::new(0),
+                time: crabxl_core::StyleId::new(0),
+                duration: crabxl_core::StyleId::new(0),
+            },
+            invalidate_caches: false,
+            metadata_counts: None,
+        };
+        let styles = crate::encode::StyleContext::Catalog(self.bank.style_catalog());
+        let limits = self.options.resources;
+        let Some(spool) = self.sheets[index].created_spool.as_mut() else {
+            return Err(Error::new(
+                ErrorKind::InvalidState,
+                "Created worksheet spool is unavailable",
+            ));
+        };
+        let date_styles = *spool.date_styles();
+        let row = spool.append_row_with(
+            styles,
+            encoding,
+            limits.max_row_bytes,
+            limits.max_cell_bytes,
+            limits.max_row_cells,
+            |cells| {
+                for value in values {
+                    match value {
+                        CellValue::Empty => cells.value(value, crabxl_core::StyleId::new(0))?,
+                        CellValue::Integer(v) => cells.integer(*v)?,
+                        CellValue::Number(v) => cells.number(*v)?,
+                        CellValue::Boolean(v) => cells.boolean(*v)?,
+                        CellValue::Text(v) => cells.text(v.as_str())?,
+                        CellValue::DateTime(dt) => {
+                            let style_id = date_styles[dt.kind() as usize]
+                                .unwrap_or_else(|| crabxl_core::StyleId::new(0));
+                            cells.date(dt, style_id)?;
+                        }
+                        CellValue::Error(_) => cells.value(value, crabxl_core::StyleId::new(0))?,
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        self.editor.created_values_dirty(id);
+        Ok(Some(row))
+    }
+
+    /// Stream one row directly into a created sheet's append-only compressed spool.
+    /// Returns `Ok(None)` when the sheet is not eligible for spooling (source-backed,
+    /// already materialized with cells/features, tight memory budget, or `wasm32`),
+    /// so the caller can fall back to `append`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn append_row_with(
+        &mut self,
+        id: SheetId,
+        mut f: impl FnMut(
+            &mut crate::RowCells<'_>,
+            u32,
+            &[Option<crabxl_core::StyleId>; 4],
+            &mut Option<crabxl_core::DateKind>,
+        ) -> Result<()>,
+    ) -> Result<Option<RowIndex>> {
+        let Some(index) = self.ensure_created_spool(id)? else {
+            return Ok(None);
+        };
+        loop {
+            let epoch = self.bank.epoch();
+            let encoding = crate::encode::ValueEncoding {
+                epoch,
+                iso_dates: false,
+                non_finite: crate::NonFiniteWritePolicy::Reject,
+                formula_attributes: crate::FormulaWritePolicy::default(),
+                date_styles: crabxl_core::TemporalStyleIds {
+                    date: crabxl_core::StyleId::new(0),
+                    datetime: crabxl_core::StyleId::new(0),
+                    time: crabxl_core::StyleId::new(0),
+                    duration: crabxl_core::StyleId::new(0),
+                },
+                invalidate_caches: false,
+                metadata_counts: None,
+            };
+            let styles = crate::encode::StyleContext::Catalog(self.bank.style_catalog());
+            let limits = self.options.resources;
+            let Some(spool) = self.sheets[index].created_spool.as_mut() else {
+                return Err(Error::new(
+                    ErrorKind::InvalidState,
+                    "Created worksheet spool is unavailable",
+                ));
+            };
+            let date_styles = *spool.date_styles();
+            let row_number = spool.next_row();
+            let mut missing = None;
+            let result = spool.append_row_with(
+                styles,
+                encoding,
+                limits.max_row_bytes,
+                limits.max_cell_bytes,
+                limits.max_row_cells,
+                |cells| f(cells, row_number, &date_styles, &mut missing),
+            );
+            match result {
+                Ok(row) => {
+                    self.editor.created_values_dirty(id);
+                    return Ok(Some(row));
+                }
+                Err(_) if let Some(kind) = missing => {
+                    self.register_created_spool_temporal_style(index, kind)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }

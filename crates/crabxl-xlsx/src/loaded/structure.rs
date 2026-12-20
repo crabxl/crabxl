@@ -455,6 +455,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             ));
         }
         if self.sheets[index].original.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.sheets[index].created_spool.is_some() {
+                self.materialize_created_spool(index)?;
+            }
             // A created sheet starts empty or as a validated copy, and every
             // later edit goes through checked model APIs, so a full pass per
             // edit is not needed (it would make building a sheet quadratic).

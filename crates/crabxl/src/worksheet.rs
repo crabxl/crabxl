@@ -221,6 +221,60 @@ impl<'a> Worksheet<'a> {
             .map_err(|error| self.context(error))?;
         Ok(index.get())
     }
+    /// Append one unstyled row by writing its cells in column order, without
+    /// building a temporary `Vec<CellInput>` first. Returns its zero-based
+    /// row index.
+    ///
+    /// On a newly created sheet written in row order, rows stream directly
+    /// into a bounded compressed buffer and only materialize into the in-memory
+    /// sheet model if later random access or edits require it.
+    ///
+    /// `f` can run more than once when the first date or time of a kind
+    /// registers its default style. Nothing of a failed attempt is committed.
+    pub fn append_row_with(
+        &mut self,
+        mut f: impl FnMut(&mut crate::write::RowWriter<'_, '_>) -> Result<()>,
+    ) -> Result<u32> {
+        let id = self.id;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(index) = self
+                .book
+                .engine
+                .append_row_with(id, |cells, row, dates, missing| {
+                    let written = f(&mut crate::write::RowWriter::from_cells(
+                        cells, row, dates, missing,
+                    ));
+                    match *missing {
+                        Some(_) => Err(Error::new(
+                            ErrorKind::InvalidState,
+                            "The date style is not registered yet",
+                        )),
+                        None => written,
+                    }
+                })
+                .map_err(|error| self.context(error))?
+            {
+                return Ok(index.get());
+            }
+        }
+        let mut values = Vec::new();
+        let dates = [None; 4];
+        let mut missing = None;
+        f(&mut crate::write::RowWriter::from_values(
+            &mut values,
+            0,
+            &dates,
+            &mut missing,
+        ))
+        .map_err(|error| self.context(error))?;
+        let index = self
+            .book
+            .engine
+            .append(id, values)
+            .map_err(|error| self.context(error))?;
+        Ok(index.get())
+    }
     /// Append rows after the last row that has cells.
     pub fn append_rows<R: IntoRow>(&mut self, rows: impl IntoIterator<Item = R>) -> Result<()> {
         for row in rows {

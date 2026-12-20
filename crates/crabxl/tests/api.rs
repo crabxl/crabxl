@@ -1180,6 +1180,8 @@ fn workbook_save_streams_direct_zip_and_preserves_scalar_round_trips() {
                 99_i64, -0.0_f64, 100.0_f64, 0.5_f64, -0.25_f64, false, "a & b", "line\n2", date,
             ))
             .unwrap();
+        // Force model materialization so save exercises DirectZip worksheet streaming.
+        let _ = sheet.value("A1").unwrap();
     }
     book.save(&path).unwrap();
 

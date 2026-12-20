@@ -124,6 +124,8 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 Error::new(ErrorKind::SheetNotFound, "Unknown hyperlink sheet identity")
             })?;
         if self.sheets[index].original.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.materialize_created_spool(index)?;
             let mut sheet = self.bank.sheet_mut(id)?;
             let result = if initialize_value {
                 sheet.set_hyperlink(address, link)

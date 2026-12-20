@@ -45,6 +45,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             calculation.add_cell(position, cell)
         };
         for index in 0..self.sheets.len() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.sheets[index].created_spool.is_some() {
+                self.materialize_created_spool(index)?;
+            }
             let sheet = &self.sheets[index];
             // The source name finds the sheet's stored cells; formulas use the
             // current name, which differs for added and renamed sheets.

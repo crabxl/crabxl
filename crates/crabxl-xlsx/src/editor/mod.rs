@@ -243,6 +243,9 @@ impl<R: Read + Seek> WorkbookEditor<R> {
     pub fn set_date_options(&mut self, epoch: DateEpoch, iso_dates: bool) {
         self.dates = (Some(epoch), iso_dates);
     }
+    pub(crate) fn iso_dates(&self) -> bool {
+        self.dates.1
+    }
     pub(crate) fn epoch(&self) -> DateEpoch {
         self.dates.0.unwrap_or(if self.book.date_1904() {
             DateEpoch::Mac1904
