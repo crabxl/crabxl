@@ -155,7 +155,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         if self
             .shared_strings
             .as_ref()
-            .is_some_and(|strings| strings.shares_values() && strings.table().is_some())
+            .is_some_and(|strings| strings.shares_values() && !strings.is_spooled())
         {
             self.text_boxes = Some(Vec::new());
         }
@@ -173,6 +173,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
     pub fn recycle_text_box(&mut self, mut text: Arc<CellText>) {
         if let Some(boxes) = &mut self.text_boxes
             && boxes.len() < 128
+            && Arc::strong_count(&text) == 1
             && let Some(value) = Arc::get_mut(&mut text)
         {
             *value = CellText::new("");

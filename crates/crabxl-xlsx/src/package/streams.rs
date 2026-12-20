@@ -4,6 +4,7 @@
 
 //! Streams operations.
 use super::*;
+use crate::strings::CompactMode;
 
 enum TextMode {
     Owned,
@@ -182,6 +183,19 @@ impl<R: Read + Seek> WorkbookReader<R> {
         mode: TextMode,
     ) -> Result<Rows<'a, R>> {
         let share_values = !matches!(mode, TextMode::Owned);
+        let compact = if matches!(
+            self.shared_string_options.memory_policy,
+            crabxl_core::MemoryPolicy::Auto(_)
+        ) && self.shared_string_options.storage != crate::SharedStringStorage::Disk
+        {
+            match mode {
+                TextMode::Owned => None,
+                TextMode::Shared => Some(CompactMode::Loaded),
+                TextMode::Reusable => Some(CompactMode::Streaming),
+            }
+        } else {
+            None
+        };
         if self.styles_transferred && self.imported_styles.is_some() && catalog.is_none() {
             return Err(invalid(
                 "Loaded row decoding requires its canonical bank styles",
@@ -245,6 +259,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
         if self.shared_strings.as_ref().is_some_and(|s| {
             (options.rich_text && !s.stats().rich_text_preserved)
                 || share_values != s.shares_values()
+                || s.compact_mode().is_some_and(|mode| Some(mode) != compact)
         }) {
             // Rebuild when changing metadata preservation or text ownership.
             self.shared_strings = None;
@@ -263,7 +278,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
                         .ok_or_else(|| invalid("Aggregate shared-string allowance overflows"))?,
                 );
             }
-            let mut parse = |share_values| {
+            let mut parse = |share_values, compact| {
                 let file = self.archive.by_name(string_part).map_err(|e| {
                     Error::caused_by(ErrorKind::Archive, "Cannot open shared-string part", e)
                         .with_part(string_part)
@@ -280,9 +295,18 @@ impl<R: Read + Seek> WorkbookReader<R> {
                     &string_options,
                     options.rich_text,
                     share_values,
+                    compact,
                 )
             };
-            let strings = match parse(share_values) {
+            let result = match parse(share_values, compact) {
+                Err(error)
+                    if compact.is_some() && error.kind() == ErrorKind::MemoryBudgetExceeded =>
+                {
+                    parse(share_values, None)
+                }
+                result => result,
+            };
+            let strings = match result {
                 Err(error)
                     if matches!(mode, TextMode::Reusable)
                         && matches!(
@@ -292,7 +316,7 @@ impl<R: Read + Seek> WorkbookReader<R> {
                                 | ErrorKind::Io
                         ) =>
                 {
-                    parse(false)?
+                    parse(false, None)?
                 }
                 result => result?,
             };

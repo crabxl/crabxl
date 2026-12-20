@@ -1451,6 +1451,64 @@ fn shared_text_modes_preserve_ids_entities_whitespace_and_owned_lifetimes() {
 }
 
 #[test]
+fn compact_reusable_strings_keep_rich_and_plain_indices_after_reader_drop() {
+    let long = "x".repeat(2048);
+    let bytes = with_strings(
+        r#"<row><c t="s"><v>2</v></c></row><row><c t="s"><v>1</v></c></row><row><c t="s"><v>0</v></c></row><row><c t="s"><v>3</v></c></row><row><c t="s"><v>3</v></c></row><row><c t="s"><v>2</v></c></row>"#,
+        &format!(
+            "<si><t/></si><si><r><rPr><b/></rPr><t>rich</t></r></si><si><t>é&amp;漢</t></si><si><t>{long}</t></si>"
+        ),
+    );
+    let mut book = WorkbookReader::new(Cursor::new(bytes)).unwrap();
+    let mut rows = book
+        .rows_with_reusable_text(
+            "A & B",
+            ReadOptions {
+                rich_text: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(rows.reuses_text_boxes());
+    let mut first = rows.next_row().unwrap().unwrap();
+    let second = rows.next_row().unwrap().unwrap();
+    assert!(matches!(second.cells[0].value, CellValue::RichText(_)));
+    let mut empty = rows.next_row().unwrap().unwrap();
+    let CellValue::Text(text) = empty.cells.pop().unwrap().value else {
+        panic!("expected empty indexed text");
+    };
+    assert_eq!(text.shared_string_index(), Some(0));
+    assert_eq!(text.as_str(), "");
+    let mut uncached = rows.next_row().unwrap().unwrap();
+    let CellValue::Text(text) = uncached.cells.pop().unwrap().value else {
+        panic!("expected uncached text");
+    };
+    assert_eq!(text.shared_string_index(), Some(3));
+    assert_eq!(text.as_str(), long);
+    let address = std::ptr::from_ref(text.as_ref());
+    rows.recycle_text_box(text);
+    let recycled = rows.next_row().unwrap().unwrap();
+    let CellValue::Text(text) = &recycled.cells[0].value else {
+        panic!("expected recycled text");
+    };
+    assert_eq!(std::ptr::from_ref(text.as_ref()), address);
+    let mut last = rows.next_row().unwrap().unwrap();
+    drop(rows);
+    drop(book);
+    let (CellValue::Text(first), CellValue::Text(last)) = (
+        first.cells.pop().unwrap().value,
+        last.cells.pop().unwrap().value,
+    ) else {
+        panic!("expected retained indexed text");
+    };
+    assert!(std::sync::Arc::ptr_eq(&first, &last));
+    assert_eq!(first.shared_string_index(), Some(2));
+    assert_eq!(last.shared_string_index(), Some(2));
+    assert_eq!(first.as_str(), "é&漢");
+    assert_eq!(last, first);
+}
+
+#[test]
 fn reusable_text_boxes_replace_the_payload_without_copying_other_rows() {
     use crabxl_xlsx::{SharedStringOptions, SharedStringStorage};
     let bytes = with_strings(
@@ -1607,6 +1665,32 @@ fn adaptive_shared_text_spills_payload_and_index_without_losing_ids() {
     });
     assert!(matches!(book.rows("A & B"),Err(e) if e.kind()==ErrorKind::MemoryBudgetExceeded));
     assert!(book.shared_string_stats().is_none());
+
+    book.set_shared_string_options(SharedStringOptions {
+        memory_policy: MemoryPolicy::Auto(crabxl_core::AutoMemory {
+            fraction_per_mille: 1000,
+            headroom_bytes: 0,
+            available_bytes: Some((working + 100_000) as u64),
+            ..Default::default()
+        }),
+        cache_bytes: 0,
+        ..SharedStringOptions::default()
+    });
+    let mut rows = book
+        .rows_with_reusable_text("A & B", ReadOptions::default())
+        .unwrap();
+    assert!(!rows.reuses_text_boxes());
+    let row = rows.next_row().unwrap().unwrap();
+    drop(rows);
+    assert!(book.shared_string_stats().unwrap().disk_backed);
+    drop(book);
+    for (cell, index) in row.cells.iter().zip([9, 0]) {
+        let CellValue::Text(value) = &cell.value else {
+            panic!("expected spilled shared text");
+        };
+        assert_eq!(value.shared_string_index(), Some(index));
+        assert_eq!(value.as_str(), text);
+    }
 }
 
 #[test]

@@ -3,11 +3,14 @@
 // Storage, budgeting and relationship integration are CrabXL implementations.
 // Source provenance: third_party/ports.json.
 
+mod compact;
 use crate::{
     memory_allowance,
     spool::{self, AnonymousSpool},
     xml::{Scope, XmlStream},
 };
+pub(crate) use compact::CompactMode;
+use compact::{CompactStrings, StreamCache};
 use crabxl_core::{CellText, CellValue, Error, ErrorKind, MemoryPolicy, ResourceLimits, Result};
 use quick_xml::events::Event;
 use std::{
@@ -256,6 +259,8 @@ pub(crate) struct SharedStrings {
     // Arc so that parallel row readers can share the finished table.
     plain_memory: Arc<Vec<Option<Box<str>>>>,
     shared_memory: Arc<Vec<Option<Arc<CellText>>>>,
+    compact: Option<Arc<CompactStrings>>,
+    stream_cache: StreamCache,
     share_values: bool,
     disk: Option<Disk>,
     cache: Vec<Option<CacheEntry>>,
@@ -273,6 +278,7 @@ impl SharedStrings {
         options: &SharedStringOptions,
         preserve_rich: bool,
         share_values: bool,
+        compact: Option<CompactMode>,
     ) -> Result<Self> {
         let result = Self::parse_impl(
             input,
@@ -281,6 +287,7 @@ impl SharedStrings {
             options,
             preserve_rich,
             share_values,
+            compact,
         );
         result.map_err(|e| e.with_part(part))
     }
@@ -291,6 +298,7 @@ impl SharedStrings {
         options: &SharedStringOptions,
         preserve_rich: bool,
         share_values: bool,
+        compact: Option<CompactMode>,
     ) -> Result<Self> {
         let allowance_details = memory_allowance(options.memory_policy, limits)?;
         let allowance = allowance_details.retained_data_bytes;
@@ -299,6 +307,8 @@ impl SharedStrings {
             memory: Arc::default(),
             plain_memory: Arc::default(),
             shared_memory: Arc::default(),
+            compact: compact.map(|mode| Arc::new(CompactStrings::new(mode))),
+            stream_cache: StreamCache::default(),
             share_values,
             disk: None,
             cache: Vec::new(),
@@ -334,13 +344,25 @@ impl SharedStrings {
                     if table.stats.entries >= options.max_entries {
                         return Err(limit("Shared-string entry limit exceeded"));
                     }
-                    return Ok(Some(Entry::plain(decoded.into_boxed_str(), share_values)));
+                    if table.compact.is_some() {
+                        table.push_compact_text(&decoded, allowance)?;
+                        return Ok(Some(None));
+                    }
+                    return Ok(Some(Some(Entry::plain(
+                        decoded.into_boxed_str(),
+                        share_values,
+                    ))));
                 }
                 if table.stats.entries >= options.max_entries {
                     return Err(limit("Shared-string entry limit exceeded"));
                 }
                 crate::encode::validate_xml_text(text)?;
-                let entry = if let Some(decoded) = crate::encode::decode_xstring(text) {
+                let decoded = crate::encode::decode_xstring(text);
+                if table.compact.is_some() {
+                    table.push_compact_text(decoded.as_deref().unwrap_or(text), allowance)?;
+                    return Ok(Some(None));
+                }
+                let entry = if let Some(decoded) = decoded {
                     Entry::plain(decoded.into_boxed_str(), share_values)
                 } else if share_values {
                     // Build canonical shared ownership once, without an
@@ -358,9 +380,11 @@ impl SharedStrings {
                     owned.push_str(text);
                     Entry::Text(owned.into_boxed_str())
                 };
-                Ok(Some(entry))
+                Ok(Some(Some(entry)))
             })? {
-                table.push(entry, options, allowance)?;
+                if let Some(entry) = entry {
+                    table.push(entry, options, allowance)?;
+                }
                 continue;
             }
             let frame = xml.next()?;
@@ -381,8 +405,12 @@ impl SharedStrings {
                     if table.stats.entries >= options.max_entries {
                         return Err(limit("Shared-string entry limit exceeded"));
                     }
-                    let entry =
-                        parse_entry(&mut xml, limits.max_cell_bytes, preserve_rich, share_values)?;
+                    let entry = parse_entry(
+                        &mut xml,
+                        limits.max_cell_bytes,
+                        preserve_rich,
+                        share_values && table.compact.is_none(),
+                    )?;
                     table.push(entry, options, allowance)?;
                 }
                 Event::Start(_) => return Err(invalid("Unexpected shared-string table element")),
@@ -407,15 +435,49 @@ impl SharedStrings {
                 .cache_maximum
                 .min(allowance.saturating_sub(disk.retained_bytes()));
             table.initialize_cache()?;
+        } else if let Some(compact) = &mut table.compact {
+            let compact = Arc::get_mut(compact)
+                .ok_or_else(|| invalid("Cannot finalize a shared compact string table"))?;
+            if compact.mode == CompactMode::Loaded {
+                compact.prepare_loaded(allowance)?;
+                table.stats.managed_bytes = compact.retained_bytes();
+            } else {
+                table.stream_cache = StreamCache::new(
+                    options
+                        .cache_bytes
+                        .min(allowance.saturating_sub(compact.retained_bytes())),
+                )?;
+            }
         }
         Ok(table)
     }
+
+    fn push_compact_text(&mut self, text: &str, allowance: usize) -> Result<()> {
+        let compact = self
+            .compact
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or_else(|| invalid("Cannot append to the compact string table"))?;
+        compact.push_text(text, allowance)?;
+        self.stats.managed_bytes = compact.retained_bytes();
+        self.stats.entries += 1;
+        Ok(())
+    }
+
     fn push(
         &mut self,
         mut entry: Entry,
         options: &SharedStringOptions,
         allowance: usize,
     ) -> Result<()> {
+        if let Some(compact) = &mut self.compact {
+            let compact = Arc::get_mut(compact)
+                .ok_or_else(|| invalid("Cannot append to a shared compact string table"))?;
+            compact.push_entry(entry, allowance)?;
+            self.stats.managed_bytes = compact.retained_bytes();
+            self.stats.entries += 1;
+            return Ok(());
+        }
         entry.set_index(self.stats.entries);
         if self.disk.is_none() {
             let rich = self.stats.rich_text_preserved;
@@ -558,6 +620,17 @@ impl SharedStrings {
     ) -> Result<CellValue> {
         if id >= self.stats.entries {
             return Err(invalid("Shared-string ID is outside the actual table"));
+        }
+        if let Some(compact) = &self.compact {
+            return match compact.mode {
+                CompactMode::Loaded => compact.loaded_value(id as usize, preserve),
+                CompactMode::Streaming => compact.stream_value(
+                    id as usize,
+                    preserve,
+                    &mut self.stream_cache,
+                    reusable_text,
+                ),
+            };
         }
         if self.disk.is_none() {
             let shared = |payload: &Arc<CellText>| {
@@ -737,7 +810,11 @@ impl SharedStrings {
             return self.limit_managed_bytes(maximum);
         }
         let mut disk = Disk::new(options, maximum)?;
-        if self.stats.rich_text_preserved {
+        if let Some(compact) = &self.compact {
+            for entry in compact.entries() {
+                disk.push(entry?, options.max_temp_bytes)?;
+            }
+        } else if self.stats.rich_text_preserved {
             for entry in self.memory.iter() {
                 disk.push(entry.view(), options.max_temp_bytes)?;
             }
@@ -772,6 +849,8 @@ impl SharedStrings {
         self.memory = Arc::default();
         self.plain_memory = Arc::default();
         self.shared_memory = Arc::default();
+        self.compact = None;
+        self.stream_cache = StreamCache::default();
         self.cache = Vec::new();
         self.cache_payload = 0;
         self.stats.managed_bytes = 0;
@@ -790,6 +869,9 @@ impl SharedStrings {
                     ErrorKind::MemoryBudgetExceeded,
                     "Shared-string table exceeds aggregate allowance",
                 ));
+            }
+            if self.stats().managed_bytes > maximum {
+                self.stream_cache = StreamCache::default();
             }
             return Ok(());
         }
@@ -834,12 +916,16 @@ impl SharedStrings {
             managed_bytes: self
                 .stats
                 .managed_bytes
+                .saturating_add(self.stream_cache.retained_bytes())
                 .saturating_add(self.disk.as_ref().map_or(0, Disk::retained_bytes)),
             ..self.stats
         }
     }
     pub(crate) fn shares_values(&self) -> bool {
         self.share_values
+    }
+    pub(crate) fn compact_mode(&self) -> Option<CompactMode> {
+        self.compact.as_ref().map(|compact| compact.mode)
     }
     pub(crate) fn is_spooled(&self) -> bool {
         self.disk.is_some()
@@ -848,6 +934,8 @@ impl SharedStrings {
     pub(crate) fn table(&self) -> Option<StringTable> {
         if self.disk.is_some() {
             None
+        } else if let Some(compact) = &self.compact {
+            (compact.mode == CompactMode::Loaded).then(|| StringTable::Compact(Arc::clone(compact)))
         } else if self.stats.rich_text_preserved {
             Some(StringTable::Entries(Arc::clone(&self.memory)))
         } else if self.share_values {
@@ -864,6 +952,7 @@ pub(crate) enum StringTable {
     Plain(Arc<Vec<Option<Box<str>>>>),
     Shared(Arc<Vec<Option<Arc<CellText>>>>),
     Entries(Arc<Vec<Entry>>),
+    Compact(Arc<CompactStrings>),
 }
 impl StringTable {
     /// The value of entry `id`, as `SharedStrings::get` returns it, or None
@@ -874,6 +963,7 @@ impl StringTable {
             Self::Entries(table) => table.get(position)?.value(preserve).ok(),
             Self::Plain(table) => table.get(position)?.as_deref().map(CellValue::text),
             Self::Shared(table) => table.get(position)?.clone().map(CellValue::Text),
+            Self::Compact(table) => table.loaded_value(position, preserve).ok(),
         }?;
         Some(with_index(value, id))
     }
