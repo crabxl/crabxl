@@ -1,7 +1,9 @@
 //! Integration tests for created-sheet append-only spooling and lazy materialization.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use crabxl::features::{DefinedName, Hyperlink, Table};
+#[cfg(feature = "calc")]
+use crabxl::features::DefinedName;
+use crabxl::features::{Hyperlink, Table};
 use crabxl::style::{Font, Style};
 use crabxl::{
     CellInput, Error, ErrorKind, ErrorValue, Formula, OpenOptions, SaveOptions, Temporal,
