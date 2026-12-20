@@ -124,6 +124,16 @@ impl Number {
             NumberRepr::Decimal(value) => value.to_f64(),
         }
     }
+    /// The stored `i64`, without allocation or conversion.
+    ///
+    /// Returns `None` for floats (including whole-valued floats and signed
+    /// zero), exact decimals, and integers outside the `i64` range.
+    pub fn as_integer(&self) -> Option<i64> {
+        match self.0 {
+            NumberRepr::Integer(value) => Some(value),
+            _ => None,
+        }
+    }
     /// The value as `i64` when it is a whole number within range.
     pub fn to_i64(&self) -> Option<i64> {
         match &self.0 {

@@ -12,6 +12,26 @@ use crabxl::{
 };
 use std::io::Cursor;
 
+#[test]
+fn as_integer_returns_only_stored_i64_values() {
+    for integer in [i64::MIN, 0, 42, i64::MAX] {
+        let Value::Number(number) = Value::from(integer) else {
+            panic!("expected a number");
+        };
+        assert_eq!(number.as_integer(), Some(integer));
+    }
+    for (float, integer) in [(42.0, 42), (-0.0, 0)] {
+        let Value::Number(number) = Value::from(float) else {
+            panic!("expected a number");
+        };
+        assert_eq!(number.as_integer(), None);
+        assert_eq!(number.to_i64(), Some(integer));
+    }
+    for exact in ["42.0", "9223372036854775808", "-9223372036854775809"] {
+        assert_eq!(Number::exact(exact).unwrap().as_integer(), None);
+    }
+}
+
 fn reopen(book: &mut Workbook) -> Workbook {
     let bytes = book
         .write_to(Cursor::new(Vec::new()), &SaveOptions::new())
