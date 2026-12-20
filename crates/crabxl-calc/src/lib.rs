@@ -444,6 +444,9 @@ impl Calculation {
             // The engine calculates fixed arrays only cell by cell.
             self.engine.engine_mut().config.family_execution = false;
         }
+        // Building the dependency graph once for all formulas is much faster
+        // than per formula, but fixed arrays need each formula's vertex.
+        self.engine.engine_mut().config.defer_graph_building = !fixed;
         for (name, values) in self.sheets.iter().zip(std::mem::take(&mut self.values)) {
             if !values.is_empty() {
                 self.engine
