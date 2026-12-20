@@ -1,6 +1,7 @@
 //! XLSX package discovery and bounded scalar worksheet streaming.
 
 mod adaptive;
+mod created_spools;
 #[cfg(not(target_arch = "wasm32"))]
 mod direct_zip;
 mod encode;
@@ -16,6 +17,7 @@ mod writer;
 mod xml;
 
 pub use adaptive::{AdaptiveRead, ReadData};
+pub use created_spools::CreatedSpools;
 pub use package::resolve_relationship_targets;
 pub use package::{SheetInfo, SheetKind, WorkbookReader};
 pub use reader::Rows;

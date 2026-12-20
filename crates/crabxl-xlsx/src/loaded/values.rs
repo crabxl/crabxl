@@ -591,25 +591,32 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             invalidate_caches: false,
             metadata_counts: None,
         };
-        let row = spool.append_row_with(styles, encoding, limits, max_new_cells, |cells| {
-            for value in values {
-                match value {
-                    CellValue::Empty => cells.value(value, crabxl_core::StyleId::new(0))?,
-                    CellValue::Integer(v) => cells.integer(*v)?,
-                    CellValue::Number(v) => cells.number(*v)?,
-                    CellValue::Boolean(v) => cells.boolean(*v)?,
-                    CellValue::Text(v) => cells.text(v.as_str())?,
-                    CellValue::DateTime(dt) => {
-                        let style_id = date_styles[dt.kind() as usize]
-                            .unwrap_or_else(|| crabxl_core::StyleId::new(0));
-                        cells.date(dt, style_id)?;
+        let row = spool.append_row_with(
+            styles,
+            encoding,
+            limits,
+            max_new_cells,
+            usize::MAX,
+            |cells| {
+                for value in values {
+                    match value {
+                        CellValue::Empty => cells.value(value, crabxl_core::StyleId::new(0))?,
+                        CellValue::Integer(v) => cells.integer(*v)?,
+                        CellValue::Number(v) => cells.number(*v)?,
+                        CellValue::Boolean(v) => cells.boolean(*v)?,
+                        CellValue::Text(v) => cells.text(v.as_str())?,
+                        CellValue::DateTime(dt) => {
+                            let style_id = date_styles[dt.kind() as usize]
+                                .unwrap_or_else(|| crabxl_core::StyleId::new(0));
+                            cells.date(dt, style_id)?;
+                        }
+                        CellValue::Error(_) => cells.value(value, crabxl_core::StyleId::new(0))?,
+                        _ => unreachable!(),
                     }
-                    CellValue::Error(_) => cells.value(value, crabxl_core::StyleId::new(0))?,
-                    _ => unreachable!(),
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         if row.get() == 0 {
             self.editor.created_values_dirty(id);
         }
@@ -699,9 +706,14 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             };
             let row_number = spool.next_row();
             let mut missing = None;
-            let result = spool.append_row_with(styles, encoding, limits, max_new_cells, |cells| {
-                f(cells, row_number, &date_styles, &mut missing)
-            });
+            let result = spool.append_row_with(
+                styles,
+                encoding,
+                limits,
+                max_new_cells,
+                usize::MAX,
+                |cells| f(cells, row_number, &date_styles, &mut missing),
+            );
             match result {
                 Ok(row) => {
                     if row_number == 0 {

@@ -48,6 +48,7 @@ pub(crate) struct CreatedSheetSpool {
     state: CreatedSpoolState,
     next_row: u32,
     cell_count: usize,
+    estimated_text_bytes: usize,
     epoch: DateEpoch,
     has_dates: bool,
     date_styles: [Option<StyleId>; 4],
@@ -69,6 +70,7 @@ impl CreatedSheetSpool {
             state: CreatedSpoolState::Open(Box::new(spool)),
             next_row: 0,
             cell_count: 0,
+            estimated_text_bytes: 0,
             epoch,
             has_dates: false,
             date_styles: [None; 4],
@@ -77,6 +79,10 @@ impl CreatedSheetSpool {
 
     pub(crate) fn cell_count(&self) -> usize {
         self.cell_count
+    }
+
+    pub(crate) fn estimated_model_bytes(&self) -> usize {
+        estimated_model_bytes_for(self.cell_count, self.estimated_text_bytes)
     }
 
     pub(crate) fn epoch(&self) -> DateEpoch {
@@ -139,6 +145,7 @@ impl CreatedSheetSpool {
         encoding: ValueEncoding,
         limits: ResourceLimits,
         max_new_cells: usize,
+        max_model_bytes: usize,
         f: impl FnOnce(&mut RowCells<'_>) -> Result<()>,
     ) -> Result<RowIndex> {
         let index = RowIndex::new(self.next_row)?;
@@ -180,12 +187,27 @@ impl CreatedSheetSpool {
         match result {
             Ok((row_cells, row_has_dates)) => {
                 let added = (buffer.data.len() - start) as u64;
+                let next_cells = self.cell_count.saturating_add(row_cells);
+                let next_text_bytes = self
+                    .estimated_text_bytes
+                    .saturating_add(usize::try_from(added).unwrap_or(usize::MAX));
+                if max_model_bytes != usize::MAX
+                    && estimated_model_bytes_for(next_cells, next_text_bytes) > max_model_bytes
+                {
+                    buffer.data.truncate(start);
+                    spool.restore_in_buf(buffer.data);
+                    return Err(Error::new(
+                        ErrorKind::MemoryBudgetExceeded,
+                        "Editable worksheet data or work allowance exceeded",
+                    ));
+                }
                 spool.restore_in_buf(buffer.data);
                 spool.commit_in_buf_bytes(added).map_err(|error| {
                     Error::caused_by(ErrorKind::Io, "Cannot commit worksheet spool row", error)
                 })?;
                 self.next_row += 1;
-                self.cell_count = self.cell_count.saturating_add(row_cells);
+                self.cell_count = next_cells;
+                self.estimated_text_bytes = next_text_bytes;
                 self.has_dates |= row_has_dates;
                 Ok(index)
             }
@@ -308,4 +330,31 @@ impl CreatedSheetSpool {
         }
         Ok(())
     }
+}
+
+const CELL_STORE_BLOCK_CELLS: usize = 512;
+const CELL_STORE_BLOCK_BYTES: usize = 512;
+
+fn estimated_model_bytes_for(cell_count: usize, text_bytes: usize) -> usize {
+    if cell_count == 0 {
+        return text_bytes;
+    }
+    let full_blocks = cell_count / CELL_STORE_BLOCK_CELLS;
+    let tail = cell_count % CELL_STORE_BLOCK_CELLS;
+    let tail_capacity = if tail == 0 {
+        0
+    } else {
+        tail.next_power_of_two().min(CELL_STORE_BLOCK_CELLS)
+    };
+    let slots = full_blocks
+        .saturating_mul(CELL_STORE_BLOCK_CELLS)
+        .saturating_add(tail_capacity);
+    let blocks = full_blocks.saturating_add(usize::from(tail > 0));
+    let storage = slots
+        .saturating_mul(size_of::<crabxl_core::Cell>())
+        .saturating_add(blocks.saturating_mul(CELL_STORE_BLOCK_BYTES));
+    let peak_headroom = CELL_STORE_BLOCK_CELLS.saturating_mul(size_of::<crabxl_core::Cell>());
+    storage
+        .saturating_add(text_bytes)
+        .saturating_add(peak_headroom)
 }

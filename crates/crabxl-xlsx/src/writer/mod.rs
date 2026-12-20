@@ -154,6 +154,8 @@ struct StoredSheet {
     compressed_level: Option<u8>,
     #[cfg(not(target_arch = "wasm32"))]
     compressed_memory: Option<Vec<u8>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    reopened_spool: Option<std::fs::File>,
     visibility: crabxl_core::SheetVisibility,
     relationships: Option<Vec<u8>>,
     relationship_spool: Option<NamedSpool>,

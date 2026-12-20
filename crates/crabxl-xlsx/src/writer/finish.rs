@@ -239,55 +239,10 @@ impl WorkbookWriter {
         for (sheet, part) in self.sheets.iter_mut().zip(sheet_parts.iter()) {
             let mut external = false;
             if sheet.direct_part.is_none() {
-                let file = sheet
-                    .file
-                    .as_mut()
-                    .ok_or_else(|| state("Missing worksheet temporary file"))?;
-                let size = file.spool_len().map_err(|error| {
-                    io_error("Cannot inspect worksheet temporary file", error).with_part(part)
-                })?;
                 let precompressed = sheet
                     .compressed_level
                     .filter(|_| sheet.live_events.is_none());
-                if let Some(events) = &mut sheet.live_events {
-                    use std::io::Read;
-                    file.rewind().map_err(|error| {
-                        io_error("Cannot rewind worksheet temporary file", error).with_part(part)
-                    })?;
-                    let (body, envelope) = sheet
-                        .live_insert
-                        .ok_or_else(|| state("Missing deferred hyperlink insertion position"))?;
-                    let mut stream = direct.start_stream(part.clone(), level).map_err(|error| {
-                        io_error("Cannot start live hyperlink worksheet", error).with_part(part)
-                    })?;
-                    io::copy(&mut (&mut *file).take(body), &mut stream).map_err(|cause| {
-                        io_error("Cannot package live hyperlink worksheet", cause)
-                    })?;
-                    let store = self
-                        .live_links
-                        .as_mut()
-                        .ok_or_else(|| state("Missing live hyperlink store"))?;
-                    external = live_hyperlinks::write_events(
-                        &mut stream,
-                        events,
-                        store,
-                        live_maximum,
-                        live_hyperlinks::EventOutput::Links {
-                            prefix: &hyperlinks::relationship_prefix(
-                                sheet.relationships.as_deref(),
-                            )?,
-                            envelope,
-                        },
-                        self.options.max_sheet_bytes.saturating_sub(size),
-                        &mut identity,
-                    )?;
-                    io::copy(&mut *file, &mut stream)
-                        .map_err(|cause| io_error("Cannot finish live worksheet footer", cause))?;
-                    let (returned, _) = stream.finish().map_err(|error| {
-                        io_error("Cannot finish live hyperlink worksheet", error).with_part(part)
-                    })?;
-                    direct = returned;
-                } else if let Some(compressed_level) = precompressed {
+                if let Some(compressed_level) = precompressed {
                     if compressed_level == level {
                         let copy_res = if let Some(bytes) = sheet.compressed_memory.as_deref() {
                             (|| -> io::Result<()> {
@@ -308,7 +263,34 @@ impl WorkbookWriter {
                                     &mut entry,
                                 )
                             })()
+                        } else if let Some(reopened) = sheet.reopened_spool.as_mut() {
+                            (|| -> io::Result<()> {
+                                reopened.rewind()?;
+                                let mut archive = zip::ZipArchive::new(BufReader::with_capacity(
+                                    self.options.buffer_bytes.max(256 * 1024),
+                                    reopened,
+                                ))
+                                .map_err(io::Error::other)?;
+                                let mut entry =
+                                    archive.by_index_raw(0).map_err(io::Error::other)?;
+                                let method = match entry.compression() {
+                                    zip::CompressionMethod::Stored => 0u16,
+                                    _ => 8u16,
+                                };
+                                direct.write_raw_entry(
+                                    part,
+                                    method,
+                                    entry.crc32(),
+                                    entry.compressed_size(),
+                                    entry.size(),
+                                    &mut entry,
+                                )
+                            })()
                         } else {
+                            let file = sheet
+                                .file
+                                .as_mut()
+                                .ok_or_else(|| state("Missing worksheet temporary file"))?;
                             (|| -> io::Result<()> {
                                 file.rewind()?;
                                 let mut archive = zip::ZipArchive::new(BufReader::with_capacity(
@@ -343,7 +325,19 @@ impl WorkbookWriter {
                                     .map_err(io::Error::other)?;
                                 let mut entry = archive.by_index(0).map_err(io::Error::other)?;
                                 direct.write_streamed_reader(part.clone(), level, &mut entry)
+                            } else if let Some(reopened) = sheet.reopened_spool.as_mut() {
+                                reopened.rewind()?;
+                                let mut archive = zip::ZipArchive::new(BufReader::with_capacity(
+                                    self.options.buffer_bytes.max(256 * 1024),
+                                    reopened,
+                                ))
+                                .map_err(io::Error::other)?;
+                                let mut entry = archive.by_index(0).map_err(io::Error::other)?;
+                                direct.write_streamed_reader(part.clone(), level, &mut entry)
                             } else {
+                                let file = sheet.file.as_mut().ok_or_else(|| {
+                                    io::Error::other("Missing worksheet temporary file")
+                                })?;
                                 file.rewind()?;
                                 let mut archive = zip::ZipArchive::new(BufReader::with_capacity(
                                     self.options.buffer_bytes.max(256 * 1024),
@@ -360,17 +354,72 @@ impl WorkbookWriter {
                         })?;
                     }
                 } else {
-                    file.rewind().map_err(|error| {
-                        io_error("Cannot rewind worksheet temporary file", error).with_part(part)
+                    let file = sheet
+                        .file
+                        .as_mut()
+                        .ok_or_else(|| state("Missing worksheet temporary file"))?;
+                    let size = file.spool_len().map_err(|error| {
+                        io_error("Cannot inspect worksheet temporary file", error).with_part(part)
                     })?;
-                    let mut reader =
-                        BufReader::with_capacity(self.options.buffer_bytes.max(256 * 1024), file);
-                    direct = direct
-                        .write_streamed_reader(part.clone(), level, &mut reader)
-                        .map_err(|error| {
-                            io_error("Cannot package worksheet temporary file", error)
+                    if let Some(events) = &mut sheet.live_events {
+                        use std::io::Read;
+                        file.rewind().map_err(|error| {
+                            io_error("Cannot rewind worksheet temporary file", error)
                                 .with_part(part)
                         })?;
+                        let (body, envelope) = sheet.live_insert.ok_or_else(|| {
+                            state("Missing deferred hyperlink insertion position")
+                        })?;
+                        let mut stream =
+                            direct.start_stream(part.clone(), level).map_err(|error| {
+                                io_error("Cannot start live hyperlink worksheet", error)
+                                    .with_part(part)
+                            })?;
+                        io::copy(&mut (&mut *file).take(body), &mut stream).map_err(|cause| {
+                            io_error("Cannot package live hyperlink worksheet", cause)
+                        })?;
+                        let store = self
+                            .live_links
+                            .as_mut()
+                            .ok_or_else(|| state("Missing live hyperlink store"))?;
+                        external = live_hyperlinks::write_events(
+                            &mut stream,
+                            events,
+                            store,
+                            live_maximum,
+                            live_hyperlinks::EventOutput::Links {
+                                prefix: &hyperlinks::relationship_prefix(
+                                    sheet.relationships.as_deref(),
+                                )?,
+                                envelope,
+                            },
+                            self.options.max_sheet_bytes.saturating_sub(size),
+                            &mut identity,
+                        )?;
+                        io::copy(&mut *file, &mut stream).map_err(|cause| {
+                            io_error("Cannot finish live worksheet footer", cause)
+                        })?;
+                        let (returned, _) = stream.finish().map_err(|error| {
+                            io_error("Cannot finish live hyperlink worksheet", error)
+                                .with_part(part)
+                        })?;
+                        direct = returned;
+                    } else {
+                        file.rewind().map_err(|error| {
+                            io_error("Cannot rewind worksheet temporary file", error)
+                                .with_part(part)
+                        })?;
+                        let mut reader = BufReader::with_capacity(
+                            self.options.buffer_bytes.max(256 * 1024),
+                            file,
+                        );
+                        direct = direct
+                            .write_streamed_reader(part.clone(), level, &mut reader)
+                            .map_err(|error| {
+                                io_error("Cannot package worksheet temporary file", error)
+                                    .with_part(part)
+                            })?;
+                    }
                 }
             }
             if external {
@@ -580,61 +629,13 @@ impl WorkbookWriter {
             .saturating_sub(self.style_memory_bytes());
         let sheet_parts = assign_sheet_parts(&self.sheets);
         for (sheet, part) in self.sheets.iter_mut().zip(sheet_parts.iter()) {
-            let sheet_file = sheet.file.as_mut().ok_or_else(|| {
-                state("Direct-streamed worksheet must be finalized with finish_file")
-            })?;
-            let size = sheet_file.spool_len().map_err(|error| {
-                io_error("Cannot inspect worksheet temporary file", error).with_part(part)
-            })?;
             #[cfg(not(target_arch = "wasm32"))]
             let precompressed = sheet
                 .compressed_level
                 .filter(|_| sheet.live_events.is_none());
             #[cfg(target_arch = "wasm32")]
             let precompressed: Option<u8> = None;
-            let parallel = if sheet.live_events.is_none() && precompressed.is_none() {
-                crate::parallel_deflate::threads(self.options.compression_level, size)
-            } else {
-                None
-            };
-            if parallel.is_none() && precompressed.is_none() {
-                start_part(
-                    &mut zip,
-                    part,
-                    options.large_file(sheet.live_events.is_some() || size >= u64::from(u32::MAX)),
-                )?;
-            }
-            sheet_file.rewind().map_err(|error| {
-                io_error("Cannot rewind worksheet temporary file", error).with_part(part)
-            })?;
-            let external = if let Some(events) = &mut sheet.live_events {
-                use std::io::Read;
-                let (body, envelope) = sheet
-                    .live_insert
-                    .ok_or_else(|| state("Missing deferred hyperlink insertion position"))?;
-                io::copy(&mut (&mut *sheet_file).take(body), &mut zip)
-                    .map_err(|cause| io_error("Cannot package live hyperlink worksheet", cause))?;
-                let maximum = live_maximum;
-                let store = self
-                    .live_links
-                    .as_mut()
-                    .ok_or_else(|| state("Missing live hyperlink store"))?;
-                let external = live_hyperlinks::write_events(
-                    &mut zip,
-                    events,
-                    store,
-                    maximum,
-                    live_hyperlinks::EventOutput::Links {
-                        prefix: &hyperlinks::relationship_prefix(sheet.relationships.as_deref())?,
-                        envelope,
-                    },
-                    self.options.max_sheet_bytes.saturating_sub(size),
-                    &mut identity,
-                )?;
-                io::copy(&mut *sheet_file, &mut zip)
-                    .map_err(|cause| io_error("Cannot finish live worksheet footer", cause))?;
-                external
-            } else if let Some(compressed_level) = precompressed {
+            let external = if let Some(compressed_level) = precompressed {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let target_level = self
@@ -650,7 +651,20 @@ impl WorkbookWriter {
                             part,
                             options,
                         )
+                    } else if let Some(reopened) = sheet.reopened_spool.as_mut() {
+                        crate::parallel_deflate::DeflateSpool::copy_into_zip(
+                            reopened,
+                            compressed_level,
+                            target_level,
+                            &mut zip,
+                            part,
+                            options,
+                            self.options.buffer_bytes,
+                        )
                     } else {
+                        let sheet_file = sheet.file.as_mut().ok_or_else(|| {
+                            state("Direct-streamed worksheet must be finalized with finish_file")
+                        })?;
                         crate::parallel_deflate::DeflateSpool::copy_into_zip(
                             sheet_file,
                             compressed_level,
@@ -668,38 +682,92 @@ impl WorkbookWriter {
                 #[cfg(target_arch = "wasm32")]
                 let _ = compressed_level;
                 false
-            } else if let Some(threads) = parallel {
-                let packed = (|| {
-                    let mut packed = crate::parallel_deflate::ParallelDeflate::new(
-                        self.options.compression_level,
-                        threads,
-                        self.options.temp_directory.as_deref(),
+            } else {
+                let sheet_file = sheet.file.as_mut().ok_or_else(|| {
+                    state("Direct-streamed worksheet must be finalized with finish_file")
+                })?;
+                let size = sheet_file.spool_len().map_err(|error| {
+                    io_error("Cannot inspect worksheet temporary file", error).with_part(part)
+                })?;
+                let parallel = if sheet.live_events.is_none() {
+                    crate::parallel_deflate::threads(self.options.compression_level, size)
+                } else {
+                    None
+                };
+                if parallel.is_none() {
+                    start_part(
+                        &mut zip,
+                        part,
+                        options
+                            .large_file(sheet.live_events.is_some() || size >= u64::from(u32::MAX)),
                     )?;
+                }
+                sheet_file.rewind().map_err(|error| {
+                    io_error("Cannot rewind worksheet temporary file", error).with_part(part)
+                })?;
+                if let Some(events) = &mut sheet.live_events {
+                    use std::io::Read;
+                    let (body, envelope) = sheet
+                        .live_insert
+                        .ok_or_else(|| state("Missing deferred hyperlink insertion position"))?;
+                    io::copy(&mut (&mut *sheet_file).take(body), &mut zip).map_err(|cause| {
+                        io_error("Cannot package live hyperlink worksheet", cause)
+                    })?;
+                    let maximum = live_maximum;
+                    let store = self
+                        .live_links
+                        .as_mut()
+                        .ok_or_else(|| state("Missing live hyperlink store"))?;
+                    let external = live_hyperlinks::write_events(
+                        &mut zip,
+                        events,
+                        store,
+                        maximum,
+                        live_hyperlinks::EventOutput::Links {
+                            prefix: &hyperlinks::relationship_prefix(
+                                sheet.relationships.as_deref(),
+                            )?,
+                            envelope,
+                        },
+                        self.options.max_sheet_bytes.saturating_sub(size),
+                        &mut identity,
+                    )?;
+                    io::copy(&mut *sheet_file, &mut zip)
+                        .map_err(|cause| io_error("Cannot finish live worksheet footer", cause))?;
+                    external
+                } else if let Some(threads) = parallel {
+                    let packed = (|| {
+                        let mut packed = crate::parallel_deflate::ParallelDeflate::new(
+                            self.options.compression_level,
+                            threads,
+                            self.options.temp_directory.as_deref(),
+                        )?;
+                        io::copy(
+                            &mut BufReader::with_capacity(
+                                self.options.buffer_bytes.max(256 * 1024),
+                                sheet_file,
+                            ),
+                            &mut packed,
+                        )?;
+                        packed.finish_into(&mut zip, part)
+                    })();
+                    packed.map_err(|error| {
+                        io_error("Cannot package worksheet temporary file", error).with_part(part)
+                    })?;
+                    false
+                } else {
                     io::copy(
                         &mut BufReader::with_capacity(
                             self.options.buffer_bytes.max(256 * 1024),
                             sheet_file,
                         ),
-                        &mut packed,
-                    )?;
-                    packed.finish_into(&mut zip, part)
-                })();
-                packed.map_err(|error| {
-                    io_error("Cannot package worksheet temporary file", error).with_part(part)
-                })?;
-                false
-            } else {
-                io::copy(
-                    &mut BufReader::with_capacity(
-                        self.options.buffer_bytes.max(256 * 1024),
-                        sheet_file,
-                    ),
-                    &mut zip,
-                )
-                .map_err(|error| {
-                    io_error("Cannot package worksheet temporary file", error).with_part(part)
-                })?;
-                false
+                        &mut zip,
+                    )
+                    .map_err(|error| {
+                        io_error("Cannot package worksheet temporary file", error).with_part(part)
+                    })?;
+                    false
+                }
             };
             if external {
                 let rel_part = crate::package::relationship_part(part);

@@ -302,6 +302,186 @@ impl WorkbookWriter {
         }
         self.close_sheet()
     }
+    /// Spool an owned workbook's borrowed sheets in display order, copying
+    /// eligible [`crate::CreatedSpools`] directly into the output ZIP without
+    /// decoding them.
+    ///
+    /// Any spooled sheet that cannot be copied raw (for example because the
+    /// writer uses a different compression level, `iso_dates`, a mismatched
+    /// epoch on a dated spool, or sheet metadata was added) is materialized
+    /// into `workbook` before writing so no data is lost. Eligible spools are
+    /// finalized in place and remain usable for repeated saves; subsequent
+    /// appends materialize the finalized spool automatically.
+    pub fn write_workbook_with_spools(
+        &mut self,
+        workbook: &mut crabxl_core::Workbook,
+        spools: &mut crate::CreatedSpools,
+    ) -> Result<()> {
+        self.ensure_open()?;
+        if !self.sheets.is_empty() || !self.paused.is_empty() || self.active.is_some() {
+            return Err(state("Workbook model export requires a fresh writer"));
+        }
+        if let Some(catalog) = workbook.style_catalog()
+            && self
+                .styles
+                .as_ref()
+                .is_none_or(|styles| styles.catalog() != catalog)
+        {
+            return Err(state(
+                "Borrowed styled export requires an identical writer catalog or from_workbook ownership transfer",
+            ));
+        }
+        if workbook.is_empty() {
+            return Err(Error::new(
+                ErrorKind::NoVisibleSheet,
+                "A workbook requires at least one worksheet",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let target_level = self
+                .options
+                .compression_level
+                .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
+            let epoch = workbook.epoch();
+            let iso_dates = self.options.iso_dates;
+            let max_sheet_bytes = self.options.max_sheet_bytes;
+            let mut to_materialize = Vec::new();
+            for (id, sheet) in workbook.sheets() {
+                if let Some(spool) = spools.spool_mut(id)
+                    && !crate::CreatedSpools::is_sheet_save_eligible(
+                        spool,
+                        sheet,
+                        epoch,
+                        target_level,
+                        iso_dates,
+                        max_sheet_bytes,
+                    )
+                {
+                    to_materialize.push(id);
+                }
+            }
+            for id in to_materialize {
+                spools.materialize(workbook, id)?;
+            }
+        }
+        if let Some(theme) = workbook.theme() {
+            let bytes = theme
+                .memory_bytes()
+                .saturating_add(self.style_memory_bytes());
+            if bytes > self.options.max_metadata_bytes {
+                return Err(limit("Workbook theme exceeds writer metadata allowance"));
+            }
+            if matches!(self.options.theme, crate::ThemeWritePolicy::Validated(_)) {
+                crate::theme::validate(
+                    theme.bytes(),
+                    "xl/theme/theme1.xml",
+                    crabxl_core::ResourceLimits {
+                        max_theme_bytes: self.options.max_metadata_bytes,
+                        max_part_bytes: self.options.max_metadata_bytes as u64,
+                        ..Default::default()
+                    },
+                )?;
+            }
+            self.options.theme =
+                if matches!(self.options.theme, crate::ThemeWritePolicy::Validated(_)) {
+                    crate::ThemeWritePolicy::Validated(theme.clone())
+                } else {
+                    crate::ThemeWritePolicy::Custom(theme.clone())
+                };
+        }
+        self.options.date_1904 = workbook.epoch() == DateEpoch::Mac1904;
+        self.options.active_sheet = workbook.active_index().unwrap_or(0);
+        self.set_workbook_features(workbook.features().cloned());
+        let original = self.canonical_styles;
+        self.canonical_styles = workbook.style_catalog().is_some();
+        let result = (|| {
+            for (id, sheet) in workbook.sheets() {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(spool) = spools.spool_mut(id) {
+                    self.write_spooled_sheet(sheet, spool)?;
+                    continue;
+                }
+                self.write_worksheet(sheet)?;
+            }
+            Ok(())
+        })();
+        self.canonical_styles = original;
+        result
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_spooled_sheet(
+        &mut self,
+        sheet: &crabxl_core::Worksheet,
+        spool: &mut crate::loaded::created_spool::CreatedSheetSpool,
+    ) -> Result<()> {
+        let name = sheet.name().to_owned();
+        validate_sheet_name(&name)?;
+        let folded = name.to_lowercase();
+        if self
+            .sheets
+            .iter()
+            .any(|existing| existing.name.to_lowercase() == folded)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Worksheet names must be unique ignoring case",
+            ));
+        }
+        if self.sheets.len() >= self.options.max_sheets {
+            return Err(limit("Workbook exceeds sheet limit"));
+        }
+        let meta_after = self
+            .catalog_bytes()
+            .saturating_add(name.len())
+            .saturating_add(self.style_memory_bytes());
+        if meta_after > self.options.max_metadata_bytes {
+            return Err(limit("Worksheet metadata exceeds allowance"));
+        }
+        let (archive, uncompressed) = crate::CreatedSpools::finalized_archive(spool)?;
+        if uncompressed > self.options.max_sheet_bytes {
+            return Err(limit("Worksheet exceeds temporary byte limit"));
+        }
+        let next_temp = self.temporary_bytes.saturating_add(uncompressed);
+        if next_temp > self.options.max_temp_bytes {
+            return Err(limit("Workbook exceeds temporary byte limit"));
+        }
+        let (compressed_memory, reopened_spool) = match archive {
+            crate::loaded::created_spool::CreatedSpoolArchive::Memory(bytes) => {
+                (Some(bytes.to_vec()), None)
+            }
+            crate::loaded::created_spool::CreatedSpoolArchive::File(file) => {
+                let reopened = file
+                    .reopen()
+                    .map_err(|error| io_error("Cannot reopen created worksheet spool", error))?;
+                (None, Some(reopened))
+            }
+        };
+        let sheet_id = self.next_sheet;
+        self.next_sheet += 1;
+        self.temporary_bytes = next_temp;
+        self.stats.peak_temp_bytes = self.stats.peak_temp_bytes.max(self.temporary_bytes);
+        self.stats.rows = self.stats.rows.saturating_add(u64::from(spool.next_row()));
+        self.stats.cells = self.stats.cells.saturating_add(spool.cell_count() as u64);
+        self.sheet_order.push(sheet_id);
+        self.sheets.push(StoredSheet {
+            kind: crate::SheetKind::Worksheet,
+            id: sheet_id,
+            name,
+            file: None,
+            direct_part: None,
+            compressed_level: Some(spool.level()),
+            compressed_memory,
+            reopened_spool,
+            visibility: sheet.visibility(),
+            relationships: None,
+            relationship_spool: None,
+            live_events: None,
+            live_insert: None,
+            features: None,
+        });
+        Ok(())
+    }
     /// Spool an owned workbook's borrowed sheets in display order. The writer
     /// must be fresh; caller-registered style IDs are shared with the models.
     /// An owned catalog must equal the writer's catalog before any output starts;
@@ -653,6 +833,8 @@ impl WorkbookWriter {
             compressed_level,
             #[cfg(not(target_arch = "wasm32"))]
             compressed_memory,
+            #[cfg(not(target_arch = "wasm32"))]
+            reopened_spool: None,
             visibility: active.visibility,
             relationships: active.relationships,
             relationship_spool,

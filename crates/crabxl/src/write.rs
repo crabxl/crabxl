@@ -290,7 +290,9 @@ pub struct RowWriter<'a, 'b> {
 }
 
 impl<'a, 'b> RowWriter<'a, 'b> {
-    pub(crate) fn from_cells(
+    /// Wrap a low-level [`crabxl_xlsx::RowCells`] emitter so callers can reuse
+    /// [`RowWriter`] encoding helpers with [`crabxl_xlsx::CreatedSpools::append_row_with`].
+    pub fn from_cells(
         cells: &'a mut crabxl_xlsx::RowCells<'b>,
         row: u32,
         dates: &'a [Option<StyleId>; 4],
@@ -304,7 +306,9 @@ impl<'a, 'b> RowWriter<'a, 'b> {
             missing,
         }
     }
-    pub(crate) fn from_values(
+    /// Wrap a `Vec<crabxl_core::CellValue>` sink for non-spooled fallback
+    /// appends using the same [`RowWriter`] encoding helpers.
+    pub fn from_values(
         values: &'a mut Vec<crabxl_core::CellValue>,
         row: u32,
         dates: &'a [Option<StyleId>; 4],

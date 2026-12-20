@@ -562,8 +562,8 @@ impl DeflateSpool {
     }
     /// Copy the finalized one-entry ZIP into `zip` without re-compressing when
     /// `compressed_level == target_level`, or transparently re-encode if the level changed.
-    pub(crate) fn copy_into_zip<W: Write + Seek>(
-        file: &mut crate::spool::NamedSpool,
+    pub(crate) fn copy_into_zip<R: io::Read + Seek, W: Write + Seek>(
+        file: &mut R,
         compressed_level: u8,
         target_level: u8,
         zip: &mut ZipWriter<W>,
