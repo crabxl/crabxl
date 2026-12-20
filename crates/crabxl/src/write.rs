@@ -28,7 +28,7 @@ use crate::row::IntoRow;
 use crate::style::Style;
 use crate::value::{CellInput, Temporal, Value, to_core};
 use crate::{Error, ErrorKind, Result};
-use crabxl_core::{Cell, ColumnDimension, ColumnIndex, RowIndex, StyleId};
+use crabxl_core::{Cell, ColumnDimension, ColumnIndex, DateKind, RowIndex, StyleId};
 use crabxl_xlsx::WorkbookWriter;
 use std::collections::HashMap;
 use std::io::{Seek, Write};
@@ -82,6 +82,8 @@ pub struct Writer {
     temporal: HashMap<(usize, &'static str), (Style, Style)>,
     /// The base of unstyled date cells: one instance, so one cache entry.
     plain: Style,
+    /// The registered style of unstyled date cells, by [`DateKind`].
+    plain_dates: [Option<StyleId>; 4],
     /// Reused for every appended row, so a row costs no cell-vector allocation.
     row: Vec<Cell>,
 }
@@ -108,6 +110,7 @@ impl Writer {
                 styles: HashMap::new(),
                 temporal: HashMap::new(),
                 plain: Style::new(),
+                plain_dates: [None; 4],
                 row: Vec::new(),
             })
         }
@@ -133,6 +136,7 @@ impl Writer {
             styles: HashMap::new(),
             temporal: HashMap::new(),
             plain: Style::new(),
+            plain_dates: [None; 4],
             row: Vec::new(),
         })
     }
@@ -269,21 +273,14 @@ impl Writer {
     }
 }
 
-/// The registered styles of unstyled date and time cells.
-struct TemporalStyles<'a> {
-    plain: &'a Style,
-    temporal: &'a HashMap<(usize, &'static str), (Style, Style)>,
-    styles: &'a HashMap<usize, (Style, StyleId)>,
-}
-
 /// Writes the cells of one row, in column order, for
 /// [`WorksheetWriter::append_row_with`]. Each call fills the next column.
 pub struct RowWriter<'a, 'b> {
     cells: &'a mut crabxl_xlsx::RowCells<'b>,
     row: u32,
     column: u32,
-    styles: &'a TemporalStyles<'a>,
-    missing: &'a mut Option<&'static str>,
+    dates: &'a [Option<StyleId>; 4],
+    missing: &'a mut Option<DateKind>,
 }
 
 impl RowWriter<'_, '_> {
@@ -342,15 +339,9 @@ impl RowWriter<'_, '_> {
     }
     /// Write a date or time with the default number format of its kind.
     pub fn temporal(&mut self, value: &Temporal) -> Result<()> {
-        let format = value.default_format();
-        let id = self
-            .styles
-            .temporal
-            .get(&(self.styles.plain.identity(), format))
-            .and_then(|(_, dated)| self.styles.styles.get(&dated.identity()))
-            .map(|(_, id)| *id);
-        let Some(id) = id else {
-            *self.missing = Some(format);
+        let kind = value.0.kind();
+        let Some(id) = self.dates[kind as usize] else {
+            *self.missing = Some(kind);
             return Err(Error::new(
                 ErrorKind::InvalidState,
                 "The date style is not registered yet",
@@ -463,17 +454,13 @@ impl WorksheetWriter<'_> {
         loop {
             let mut missing = None;
             let writer = &mut *self.writer;
-            let styles = TemporalStyles {
-                plain: &writer.plain,
-                temporal: &writer.temporal,
-                styles: &writer.styles,
-            };
+            let dates = &writer.plain_dates;
             let written = writer.inner.write_row_with(row, |cells| {
                 let written = f(&mut RowWriter {
                     cells,
                     row: index,
                     column: 0,
-                    styles: &styles,
+                    dates,
                     missing: &mut missing,
                 });
                 // A caller that recovered from the missing style must not
@@ -486,13 +473,15 @@ impl WorksheetWriter<'_> {
                     None => written,
                 }
             });
-            let Some(format) = missing else {
+            let Some(kind) = missing else {
                 written?;
                 break;
             };
             let plain = self.writer.plain.clone();
-            let dated = self.writer.temporal_style(&plain, format);
-            self.writer.style_id(&dated)?;
+            let dated = self
+                .writer
+                .temporal_style(&plain, kind.default_number_format());
+            self.writer.plain_dates[kind as usize] = Some(self.writer.style_id(&dated)?);
         }
         let state = self.writer.state(self.id);
         state.next_row = index + 1;
