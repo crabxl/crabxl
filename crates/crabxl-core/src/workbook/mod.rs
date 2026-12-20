@@ -159,15 +159,16 @@ impl Workbook {
             .filter(|(i, _)| *i != index)
             .map(|(_, entry)| entry.sheet.len())
             .sum::<usize>();
+        let style_bytes = self.style_bytes();
         let remaining = self
             .limits
             .max_bytes
             .saturating_sub(self.slot_bytes())
             .saturating_sub(other_bytes)
             .saturating_sub(self.theme_bytes())
-            .saturating_sub(self.style_bytes());
+            .saturating_sub(style_bytes);
         let cells = self.limits.max_cells.saturating_sub(other_cells);
-        let allocation_allowance = remaining.saturating_add(self.style_bytes());
+        let allocation_allowance = remaining.saturating_add(style_bytes);
         let style_ceiling = self.limits.max_bytes;
         let sheet = &mut self.entries[index].sheet;
         let original = sheet.edit_limits();
@@ -684,26 +685,33 @@ impl WorksheetEditor<'_> {
     /// Append one row, prevalidating cell allowances and preparing shared temporal
     /// styles before committing cells. Valid interned styles may remain after failure.
     pub fn append(&mut self, values: Vec<CellValue>) -> Result<RowIndex> {
-        let bytes = self.sheet.preflight_append(&values)?;
+        let (bytes, payload) = self.sheet.preflight_append_with_payload(&values)?;
         let mut styles = [crate::StyleId::new(0); 4];
         let mut prepared = [false; 4];
+        let mut styles_grew = false;
         for value in &values {
             if let Some(value) = value.temporal_value() {
                 let index = temporal_index(value.kind());
                 if !prepared[index] {
-                    styles[index] =
-                        self.prepare_temporal(crate::StyleId::new(0), value.kind(), bytes)?;
+                    let (id, grew) =
+                        self.prepare_temporal_tracked(crate::StyleId::new(0), value.kind(), bytes)?;
+                    styles[index] = id;
+                    styles_grew |= grew;
                     prepared[index] = true;
                 }
             }
         }
-        self.sheet.append_with_styles(values, |value| {
-            value
-                .temporal_value()
-                .map_or(crate::StyleId::new(0), |value| {
-                    styles[temporal_index(value.kind())]
-                })
-        })
+        if styles_grew {
+            self.sheet.preflight_append(&values)?;
+        }
+        self.sheet
+            .append_prevalidated_with_styles(values, payload, |value| {
+                value
+                    .temporal_value()
+                    .map_or(crate::StyleId::new(0), |value| {
+                        styles[temporal_index(value.kind())]
+                    })
+            })
     }
     fn prepare_temporal(
         &mut self,
@@ -711,12 +719,25 @@ impl WorksheetEditor<'_> {
         kind: crate::DateKind,
         bytes: usize,
     ) -> Result<crate::StyleId> {
+        Ok(self.prepare_temporal_tracked(base, kind, bytes)?.0)
+    }
+    fn prepare_temporal_tracked(
+        &mut self,
+        base: crate::StyleId,
+        kind: crate::DateKind,
+        bytes: usize,
+    ) -> Result<(crate::StyleId, bool)> {
         let Some(bank) = self.styles.as_mut() else {
-            return Ok(base);
+            return Ok((base, false));
         };
         let maximum = self.allocation_allowance.saturating_sub(bytes);
-        let result = if let Some(registry) = bank.as_mut() {
-            registry.register_temporal_format_with_limit(base, kind, maximum)
+        let (result, grew) = if let Some(registry) = bank.as_mut() {
+            let before_formats = registry.catalog().cell_formats.len();
+            let before_numbers = registry.catalog().number_formats.len();
+            let res = registry.register_temporal_format_with_limit(base, kind, maximum);
+            let grew = registry.catalog().cell_formats.len() != before_formats
+                || registry.catalog().number_formats.len() != before_numbers;
+            (res, grew)
         } else {
             let mut registry = crate::StyleRegistry::new(crate::StyleLimits {
                 max_bytes: maximum,
@@ -729,16 +750,18 @@ impl WorksheetEditor<'_> {
                 ..Default::default()
             })?;
             **bank = Some(registry);
-            Ok(id)
+            (Ok(id), true)
         };
-        let style_bytes = bank.as_ref().map_or(0, crate::StyleRegistry::memory_bytes);
-        let mut limits = self.sheet.edit_limits();
-        limits.max_bytes = self
-            .original
-            .max_bytes
-            .min(self.allocation_allowance.saturating_sub(style_bytes));
-        self.sheet.set_edit_limits(limits);
-        result
+        if grew {
+            let style_bytes = bank.as_ref().map_or(0, crate::StyleRegistry::memory_bytes);
+            let mut limits = self.sheet.edit_limits();
+            limits.max_bytes = self
+                .original
+                .max_bytes
+                .min(self.allocation_allowance.saturating_sub(style_bytes));
+            self.sheet.set_edit_limits(limits);
+        }
+        result.map(|id| (id, grew))
     }
     /// Remove and transfer one physical cell.
     pub fn remove(&mut self, address: CellAddress) -> Result<Option<Cell>> {

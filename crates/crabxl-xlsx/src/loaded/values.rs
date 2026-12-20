@@ -17,7 +17,6 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             self.sheet(id)?;
             let row = self.edit_structure_when(id, |sheet| sheet.append(values), |_| true)?;
             self.editor.styles_changed();
-            self.rebalance()?;
             return Ok(row);
         }
         self.editor.model_font_count = self.bank.style_catalog().map(|catalog| catalog.fonts.len());
@@ -42,7 +41,9 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             if created && result.is_ok() {
                 self.editor.created_values_dirty(id);
             }
-            self.rebalance()?;
+            if !created || self.editor.book.has_shared_strings() {
+                self.rebalance()?;
+            }
             return result;
         }
         let sheet = self.bank.sheet(id)?;

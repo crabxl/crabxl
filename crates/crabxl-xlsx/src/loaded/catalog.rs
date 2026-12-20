@@ -544,12 +544,12 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         self.rebalance()
     }
     pub(super) fn reserve_workbook_patch(&mut self, planned: usize) -> Result<()> {
+        let mapping = self.mapping_bytes();
         let package = self
             .package_extra_bytes()
             .saturating_sub(self.editor.patch_bytes())
             .saturating_add(planned);
-        let retained = self
-            .mapping_bytes()
+        let retained = mapping
             .saturating_add(package)
             .saturating_add(self.bank.charged_bytes());
         let maximum = self
@@ -561,7 +561,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .rebalance_strings_for_retained(retained, maximum)?;
         let available = maximum
             .checked_sub(
-                self.mapping_bytes()
+                mapping
                     .saturating_add(package)
                     .saturating_add(self.editor.book.retained_source_bytes()),
             )

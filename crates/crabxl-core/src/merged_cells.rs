@@ -226,6 +226,9 @@ impl MergedRanges {
         Some(removed)
     }
 
+    pub(crate) fn has_any(&self) -> bool {
+        !self.ranges.is_empty() || !self.detached.is_empty()
+    }
     /// Resolve the most recently registered covering non-anchor appearance.
     pub fn virtual_style(&self, address: CellAddress) -> Option<StyleId> {
         let mut best = None;

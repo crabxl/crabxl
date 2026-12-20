@@ -458,14 +458,19 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             // A created sheet starts empty or as a validated copy, and every
             // later edit goes through checked model APIs, so a full pass per
             // edit is not needed (it would make building a sheet quadratic).
-            self.reserve_workbook_patch(self.editor.patch_bytes().saturating_add(scratch))?;
+            let needs_rebalance = scratch > 0 || self.editor.book.has_shared_strings();
+            if needs_rebalance {
+                self.reserve_workbook_patch(self.editor.patch_bytes().saturating_add(scratch))?;
+            }
             let result = edit(&mut self.bank.sheet_mut(id)?);
             if let Ok(value) = &result
                 && changed(value)
             {
                 self.editor.created_values_dirty(id);
             }
-            self.rebalance()?;
+            if needs_rebalance {
+                self.rebalance()?;
+            }
             return result;
         }
         let original = self.sheets[index].original.ok_or_else(|| {

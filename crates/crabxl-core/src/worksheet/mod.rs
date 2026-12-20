@@ -456,57 +456,73 @@ impl Worksheet {
     /// sheet bytes. Coordinators can reserve shared operation space before
     /// calling `append`; subsequent mutation requires a fresh validation.
     pub fn preflight_append(&self, values: &[CellValue]) -> Result<usize> {
+        Ok(self.preflight_append_with_payload(values)?.0)
+    }
+    pub(crate) fn preflight_append_with_payload(
+        &self,
+        values: &[CellValue],
+    ) -> Result<(usize, usize)> {
         let row = RowIndex::new(self.row_extent())?;
-        for column in 0..values.len() {
-            let address = CellAddress::new(row.get(), column as u32)?;
-            if self.merges.virtual_style(address).is_some() {
-                return Err(
-                    Error::new(ErrorKind::InvalidData, "Cannot append over merged cells")
-                        .with_cell(address),
-                );
-            }
-        }
-
-        RowIndex::new(self.row_extent())?;
         if values.len() > MAX_COLUMNS as usize {
             return Err(invalid("Appended row exceeds column bounds"));
         }
-        let bytes = values
+        if self.merges.has_any() {
+            for column in 0..values.len() {
+                let address = CellAddress::new(row.get(), column as u32)?;
+                if self.merges.virtual_style(address).is_some() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "Cannot append over merged cells",
+                    )
+                    .with_cell(address));
+                }
+            }
+        }
+        let payload = values
             .iter()
             .map(CellValue::heap_bytes)
-            .fold(self.charged, usize::saturating_add);
+            .fold(0usize, usize::saturating_add);
+        let bytes = self.charged.saturating_add(payload);
         let (growth, work) = self.cells.append_growth(values.len());
         let count = self.len().saturating_add(values.len());
         self.check(bytes.saturating_add(work), count)?;
-        Ok(bytes.saturating_add(growth))
+        Ok((bytes.saturating_add(growth), payload))
     }
     pub(crate) fn append_with_styles(
         &mut self,
         values: Vec<CellValue>,
         style: impl Fn(&CellValue) -> StyleId,
     ) -> Result<RowIndex> {
-        self.preflight_append(&values)?;
-        let payload = values
-            .iter()
-            .map(CellValue::heap_bytes)
-            .fold(0usize, usize::saturating_add);
+        let (_, payload) = self.preflight_append_with_payload(&values)?;
+        self.append_prevalidated_with_styles(values, payload, style)
+    }
+    pub(crate) fn append_prevalidated_with_styles(
+        &mut self,
+        values: Vec<CellValue>,
+        payload: usize,
+        style: impl Fn(&CellValue) -> StyleId,
+    ) -> Result<RowIndex> {
         let storage = self.cells.storage_bytes();
         let index = RowIndex::new(self.row_extent())?;
-        for (column, value) in values.into_iter().enumerate() {
-            let style = style(&value);
-            let cell = Cell {
-                address: CellAddress::new(index.get(), column as u32)?,
-                value,
-                style,
-            };
-            self.cells.insert(key(cell.address), cell);
-        }
+        let row_num = index.get();
+        self.cells
+            .append_sorted(values.into_iter().enumerate().map(|(column, value)| {
+                let style = style(&value);
+                Cell {
+                    address: CellAddress {
+                        row: index,
+                        column: ColumnIndex::from_validated(column as u32),
+                    },
+                    value,
+                    style,
+                }
+            }));
         self.charged = self
             .charged
             .saturating_sub(storage)
             .saturating_add(self.cells.storage_bytes())
             .saturating_add(payload);
-        self.append_cursor = index.get() + 1;
+        self.append_cursor = row_num + 1;
         self.dirty = true;
         Ok(index)
     }

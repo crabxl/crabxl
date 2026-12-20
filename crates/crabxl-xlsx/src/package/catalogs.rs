@@ -151,6 +151,9 @@ impl<R: Read + Seek> WorkbookReader<R> {
                 .saturating_sub(strings.minimum_managed_bytes())
         })
     }
+    pub(crate) fn has_shared_strings(&self) -> bool {
+        self.shared_strings.is_some()
+    }
     pub(crate) fn retained_source_bytes(&self) -> usize {
         self.catalog_memory_bytes().saturating_add(
             self.shared_strings

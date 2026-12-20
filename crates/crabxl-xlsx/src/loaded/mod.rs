@@ -325,10 +325,13 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .saturating_sub(self.editor.book.retained_source_bytes())
     }
     pub(super) fn rebalance(&mut self) -> Result<()> {
-        let retained = self
-            .mapping_bytes()
+        let mapping = self.mapping_bytes();
+        let package_retained = self.editor.retained_package_bytes();
+        let source_retained = self.editor.book.retained_source_bytes();
+        let package_extra = package_retained.saturating_sub(source_retained);
+        let retained = mapping
             .saturating_add(self.bank.charged_bytes())
-            .saturating_add(self.package_extra_bytes());
+            .saturating_add(package_extra);
         let maximum = self
             .allowance
             .retained_data_bytes
@@ -336,8 +339,13 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         self.editor
             .book
             .rebalance_strings_for_retained(retained, maximum)?;
+        let source_after = self.editor.book.retained_source_bytes();
         let available = maximum
-            .checked_sub(self.source_bytes())
+            .checked_sub(
+                mapping
+                    .saturating_add(package_extra)
+                    .saturating_add(source_after),
+            )
             .ok_or_else(budget)?;
         self.bank.set_memory_allowance(available)
     }

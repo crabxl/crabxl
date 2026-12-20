@@ -52,6 +52,10 @@ impl ColumnIndex {
     pub const fn get(self) -> u32 {
         self.0
     }
+    pub(crate) const fn from_validated(value: u32) -> Self {
+        debug_assert!(value < MAX_COLUMNS);
+        Self(value)
+    }
 }
 
 /// A validated cell position, independent of any workbook.

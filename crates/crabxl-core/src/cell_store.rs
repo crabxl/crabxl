@@ -133,6 +133,54 @@ impl CellStore {
             .ok()
             .map(|index| &mut block[index])
     }
+    pub(crate) fn append_sorted(&mut self, cells: impl IntoIterator<Item = Cell>) {
+        let mut iter = cells.into_iter().peekable();
+        while iter.peek().is_some() {
+            if let Some(mut last) = self.blocks.last_entry()
+                && last.get().len() < BLOCK_CELLS
+            {
+                let block = last.get_mut();
+                while block.len() < BLOCK_CELLS {
+                    let Some(cell) = iter.next() else {
+                        break;
+                    };
+                    let target = key(&cell);
+                    debug_assert!(self.last.is_none_or(|prev| target > prev));
+                    self.slots += reserve_growth(block);
+                    block.push(cell);
+                    self.last = Some(target);
+                    self.len += 1;
+                }
+                self.tail_len = block.len();
+                self.tail_capacity = block.capacity();
+            } else {
+                let Some(first_cell) = iter.next() else {
+                    break;
+                };
+                let first_key = key(&first_cell);
+                debug_assert!(self.last.is_none_or(|prev| first_key > prev));
+                let mut block = vec![first_cell];
+                self.slots += 1;
+                self.last = Some(first_key);
+                self.len += 1;
+                while block.len() < BLOCK_CELLS {
+                    let Some(cell) = iter.next() else {
+                        break;
+                    };
+                    let target = key(&cell);
+                    debug_assert!(self.last.is_none_or(|prev| target > prev));
+                    self.slots += reserve_growth(&mut block);
+                    block.push(cell);
+                    self.last = Some(target);
+                    self.len += 1;
+                }
+                self.tail_first = Some(first_key);
+                self.tail_len = block.len();
+                self.tail_capacity = block.capacity();
+                self.blocks.insert(first_key, block);
+            }
+        }
+    }
     pub(crate) fn insert(&mut self, target: Key, cell: Cell) -> Option<Cell> {
         if self.last.is_none_or(|last| target > last) {
             return self.insert_inner(target, cell);
