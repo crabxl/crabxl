@@ -301,7 +301,10 @@ impl CreatedSheetSpool {
                 Error::caused_by(ErrorKind::Archive, "Cannot read worksheet spool", error)
             })?;
             let mut rows = Rows::new(
-                BufReader::with_capacity(limits.input_buffer_bytes, entry),
+                BufReader::with_capacity(
+                    limits.input_buffer_bytes,
+                    crate::package::part_stream::PartStream::from_zip(entry),
+                ),
                 "xl/worksheets/spool.xml".to_owned(),
                 limits,
                 read_options,
@@ -321,7 +324,10 @@ impl CreatedSheetSpool {
                 Error::caused_by(ErrorKind::Archive, "Cannot read worksheet spool", error)
             })?;
             let mut rows = Rows::new(
-                BufReader::with_capacity(limits.input_buffer_bytes, entry),
+                BufReader::with_capacity(
+                    limits.input_buffer_bytes,
+                    crate::package::part_stream::PartStream::from_zip(entry),
+                ),
                 "xl/worksheets/spool.xml".to_owned(),
                 limits,
                 read_options,

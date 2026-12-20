@@ -9,6 +9,7 @@ pub(crate) mod parallel;
 mod rows;
 mod values;
 
+use crate::package::part_stream::PartStream;
 use crate::xml::{Scope, XmlStream, append_xml_text};
 use crabxl_core::{
     Cell, CellAddress, CellText, CellValue, Error, ErrorKind, ExactInteger, Formula, ReadOptions,
@@ -20,7 +21,6 @@ use std::{
     iter::FusedIterator,
     sync::Arc,
 };
-use zip::read::ZipFile;
 
 /// A bounded, sparse worksheet row stream borrowing its workbook source.
 ///
@@ -28,7 +28,7 @@ use zip::read::ZipFile;
 /// Dropping early releases the borrow without reading or validating unread data.
 /// An owned batch remains usable after this reader and its workbook are dropped.
 pub struct Rows<'a, R: Read + Seek> {
-    xml: XmlStream<BufReader<ZipFile<'a, R>>>,
+    xml: XmlStream<BufReader<PartStream<'a, R>>>,
     limits: ResourceLimits,
     options: ReadOptions,
     next_row_index: u32,
@@ -64,7 +64,7 @@ pub struct Rows<'a, R: Read + Seek> {
 }
 impl<'a, R: Read + Seek> Rows<'a, R> {
     pub(crate) fn new(
-        input: BufReader<ZipFile<'a, R>>,
+        input: BufReader<PartStream<'a, R>>,
         part: String,
         limits: ResourceLimits,
         options: ReadOptions,

@@ -279,7 +279,7 @@ mod tests {
         let mut archive = zip::ZipArchive::new(zip.finish()?)?;
         let input = archive.by_name("sheet.xml")?;
         let mut rows = Rows::new(
-            BufReader::new(input),
+            BufReader::new(crate::package::part_stream::PartStream::from_zip(input)),
             "sheet.xml".into(),
             ResourceLimits::default(),
             ReadOptions::default(),

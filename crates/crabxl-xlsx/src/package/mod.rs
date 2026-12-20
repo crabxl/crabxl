@@ -4,6 +4,7 @@
 
 mod catalogs;
 mod hyperlinks;
+pub(crate) mod part_stream;
 mod streams;
 mod worksheet_metadata;
 

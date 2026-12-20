@@ -304,7 +304,12 @@ impl<R: Read + Seek> WorkbookReader<R> {
                 );
             }
             let mut parse = |share_values, compact| {
-                let file = self.archive.by_name(string_part).map_err(|e| {
+                let file = super::part_stream::PartStream::open(
+                    &mut self.archive,
+                    string_part,
+                    self.limits.input_buffer_bytes,
+                )
+                .map_err(|e| {
                     Error::caused_by(ErrorKind::Archive, "Cannot open shared-string part", e)
                         .with_part(string_part)
                 })?;
@@ -350,7 +355,12 @@ impl<R: Read + Seek> WorkbookReader<R> {
         if let (Some(pool), Some(strings)) = (&pool, &mut self.shared_strings) {
             strings.limit_or_spill(&self.shared_string_options, pool.available(0)?)?;
         }
-        let file = self.archive.by_name(&part).map_err(|e| {
+        let file = super::part_stream::PartStream::open(
+            &mut self.archive,
+            &part,
+            self.limits.input_buffer_bytes,
+        )
+        .map_err(|e| {
             Error::caused_by(ErrorKind::Archive, "Cannot open worksheet part", e)
                 .with_part(part.clone())
         })?;
