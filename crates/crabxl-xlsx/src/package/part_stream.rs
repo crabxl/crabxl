@@ -42,8 +42,11 @@ impl<'a, R: Read + Seek> PartStream<'a, R> {
         name: &str,
         input_buffer_bytes: usize,
     ) -> ZipResult<Self> {
+        let Some(index) = archive.index_for_name(name) else {
+            return Err(zip::result::ZipError::FileNotFound);
+        };
         let (use_deflated, expected_crc, size) = {
-            let raw = archive.by_name_raw(name.as_bytes())?;
+            let raw = archive.by_index_raw(index)?;
             (
                 raw.compression() == CompressionMethod::Deflated && !raw.encrypted(),
                 raw.crc32(),
@@ -51,9 +54,9 @@ impl<'a, R: Read + Seek> PartStream<'a, R> {
             )
         };
         if !use_deflated {
-            return Ok(Self::Zip(archive.by_name(name)?));
+            return Ok(Self::Zip(archive.by_index(index)?));
         }
-        let raw = archive.by_name_raw(name.as_bytes())?;
+        let raw = archive.by_index_raw(index)?;
         let compressed_cap = input_buffer_bytes.clamp(1, MAX_COMPRESSED_BUFFER_BYTES);
         let decoder = Box::new(flate2::bufread::DeflateDecoder::new(
             BufReader::with_capacity(compressed_cap, raw),
@@ -86,8 +89,15 @@ impl<R: Read> Read for PartStream<'_, R> {
                 }
                 let n = decoder.read(buf)?;
                 if n > 0 {
+                    let next_read = read.saturating_add(n as u64);
+                    if next_read > *size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Decompressed ZIP entry exceeds declared size",
+                        ));
+                    }
+                    *read = next_read;
                     hasher.update(&buf[..n]);
-                    *read = read.saturating_add(n as u64);
                     return Ok(n);
                 }
                 if !*verified {
