@@ -646,11 +646,26 @@ pub(crate) fn worker_cell_token(
     cell_maximum: usize,
     entities: bool,
 ) -> Option<(&str, &str, usize)> {
-    // An inline header over <v> must not reach the inline decoder: the event path rejects it.
-    inline_text_token(bytes, maximum, cell_maximum, entities).or_else(|| {
-        scalar_value_token(bytes, maximum, cell_maximum)
-            .filter(|(header, _, _)| !header.contains("inlineStr"))
-    })
+    if maximum < 4 || !(bytes.starts_with(b"<c ") || bytes.starts_with(b"<c>")) {
+        return None;
+    }
+    let end = memchr::memchr(b'>', bytes)?;
+    if end + 1 > maximum {
+        return None;
+    }
+    let header = &bytes[1..end];
+    let rest = &bytes[end + 1..];
+    if let Some(value) = rest.strip_prefix(b"<v>") {
+        let (header, value, length) = scalar_value_token(header, value, maximum, cell_maximum)?;
+        // An inline header over <v> must not reach the inline decoder.
+        return (!header.contains("inlineStr")).then_some((header, value, end + 4 + length));
+    }
+    if bytes.starts_with(b"<c ") {
+        let (header, value, length) =
+            inline_text_token(header, rest, maximum, cell_maximum, entities)?;
+        return Some((header, value, end + 1 + length));
+    }
+    None
 }
 
 /// Resolve the five predefined XML entities, as the event reader does.
@@ -686,18 +701,13 @@ pub(crate) fn unescape_predefined(text: &str) -> Option<std::borrow::Cow<'_, str
 
 /// `<c t="inlineStr"><is><t>text</t></is></c>` with no carriage return in the
 /// text, and no entity unless `entities`. Anything else keeps the event path.
-fn inline_text_token(
-    bytes: &[u8],
+fn inline_text_token<'a>(
+    header: &'a [u8],
+    rest: &'a [u8],
     maximum: usize,
     cell_maximum: usize,
     entities: bool,
-) -> Option<(&str, &str, usize)> {
-    if maximum < 4 || !bytes.starts_with(b"<c ") {
-        return None;
-    }
-    let end = bytes.iter().position(|byte| *byte == b'>')?;
-    let header = bytes.get(1..end)?;
-    let rest = bytes.get(end + 1..)?;
+) -> Option<(&'a str, &'a str, usize)> {
     let open = [
         b"<is><t>".as_slice(),
         b"<is><t xml:space=\"preserve\">".as_slice(),
@@ -705,13 +715,12 @@ fn inline_text_token(
     .into_iter()
     .find(|open| rest.starts_with(open))?
     .len();
-    let start = end + 1 + open;
-    let length = bytes.get(start..)?.iter().position(|byte| *byte == b'<')?;
-    let value = bytes.get(start..start + length)?;
-    if end + 1 > maximum
-        || length.saturating_add(1) > maximum
+    let tail = &rest[open..];
+    let length = tail.iter().position(|byte| *byte == b'<')?;
+    let value = &tail[..length];
+    if length.saturating_add(1) > maximum
         || length > cell_maximum
-        || !bytes.get(start + length..)?.starts_with(b"</t></is></c>")
+        || !tail[length..].starts_with(b"</t></is></c>")
         || !header.is_ascii()
         || !header.windows(14).any(|part| part == b" t=\"inlineStr\"")
         || value
@@ -723,32 +732,24 @@ fn inline_text_token(
     Some((
         std::str::from_utf8(header).ok()?,
         std::str::from_utf8(value).ok()?,
-        start + length + 13,
+        open + length + 13,
     ))
 }
 
-pub(crate) fn scalar_value_token(
-    bytes: &[u8],
+fn scalar_value_token<'a>(
+    header: &'a [u8],
+    tail: &'a [u8],
     maximum: usize,
     cell_maximum: usize,
-) -> Option<(&str, &str, usize)> {
-    if maximum < 4 || !(bytes.starts_with(b"<c ") || bytes.starts_with(b"<c>")) {
-        return None;
-    }
-    let end = bytes.iter().position(|byte| *byte == b'>')?;
-    if end + 1 > maximum || !bytes.get(end + 1..)?.starts_with(b"<v>") {
-        return None;
-    }
-    let start = end + 4;
-    let length = bytes.get(start..)?.iter().position(|byte| *byte == b'<')?;
+) -> Option<(&'a str, &'a str, usize)> {
+    let length = memchr::memchr(b'<', tail)?;
     if length.saturating_add(1) > maximum
         || length > cell_maximum
-        || !bytes.get(start + length..)?.starts_with(b"</v></c>")
+        || !tail[length..].starts_with(b"</v></c>")
     {
         return None;
     }
-    let header = bytes.get(1..end)?;
-    let value = bytes.get(start..start + length)?;
+    let value = &tail[..length];
     if !header.is_ascii()
         || !value.iter().all(|byte| {
             byte.is_ascii_digit()
@@ -761,7 +762,7 @@ pub(crate) fn scalar_value_token(
     Some((
         std::str::from_utf8(header).ok()?,
         std::str::from_utf8(value).ok()?,
-        start + length + 8,
+        length + 8,
     ))
 }
 

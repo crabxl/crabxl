@@ -505,6 +505,7 @@ impl Pipeline {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crabxl_core::CellValue;
 
     fn context(capture_dimensions: bool) -> Context {
         Context {
@@ -532,6 +533,12 @@ mod tests {
         let plain = r#"<row r="1" spans="1:2" x14ac:dyDescent="0.3"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>1.5</v></c></row>
             <row r="3"/><row r='4'><c r="C4" s="1"><v>2</v></c></row>"#;
         assert_eq!(rows(plain, false), Some(vec![(0, 2), (2, 0), (3, 1)]));
+        let mixed = r#"<row r="1"><c><v>1</v></c><c t="inlineStr"><is><t xml:space="preserve"> x </t></is></c><c><v>2</v></c></row>"#;
+        let mixed = parse_block(mixed.as_bytes(), &context(false)).unwrap();
+        assert_eq!(mixed[0].cells.len(), 3);
+        assert_eq!(mixed[0].cells[0].value, CellValue::Integer(1));
+        assert_eq!(mixed[0].cells[1].value, CellValue::text(" x "));
+        assert_eq!(mixed[0].cells[2].value, CellValue::Integer(2));
         assert_eq!(rows("", false), Some(vec![]));
         // Captured row formatting keeps the row tag for the reading thread.
         let block = parse_block(plain.as_bytes(), &context(true)).unwrap();
