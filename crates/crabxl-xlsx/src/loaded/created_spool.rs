@@ -206,7 +206,7 @@ impl CreatedSheetSpool {
     }
 
     pub(crate) fn materialize_into(
-        mut self,
+        &mut self,
         sheet: &mut Worksheet,
         catalog: Option<&StyleCatalog>,
         limits: ResourceLimits,
@@ -222,14 +222,14 @@ impl CreatedSheetSpool {
             catalog: &imported.catalog,
             imported,
         });
-        let CreatedSpoolState::Finalized { file, memory, .. } = self.state else {
+        let CreatedSpoolState::Finalized { file, memory, .. } = &self.state else {
             return Err(Error::new(
                 ErrorKind::InvalidState,
                 "Created worksheet spool is not finalized",
             ));
         };
-        if let Some(bytes) = memory {
-            let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).map_err(|error| {
+        if let Some(bytes) = memory.as_deref() {
+            let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| {
                 Error::caused_by(ErrorKind::Archive, "Cannot open worksheet spool", error)
             })?;
             let entry = archive.by_index(0).map_err(|error| {

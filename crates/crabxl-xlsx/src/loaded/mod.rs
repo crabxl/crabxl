@@ -727,39 +727,46 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn materialize_created_spool(&mut self, index: usize) -> Result<()> {
-        let Some(spool) = self.sheets[index].created_spool.take() else {
+        let Some(mut spool) = self.sheets[index].created_spool.take() else {
             return Ok(());
         };
         let id = self.sheets[index].id;
-        let mut incoming = Worksheet::new(
-            self.bank.sheet(id)?.name(),
-            EditLimits {
-                max_bytes: self
-                    .options
-                    .workbook
-                    .sheet
-                    .max_bytes
-                    .min(self.options.resources.max_materialized_bytes),
-                max_cells: self.options.workbook.sheet.max_cells.min(
-                    self.options
+        let result = (|| -> Result<()> {
+            let mut incoming = Worksheet::new(
+                self.bank.sheet(id)?.name(),
+                EditLimits {
+                    max_bytes: self
+                        .options
                         .workbook
-                        .max_cells
-                        .saturating_sub(self.bank.cell_count()),
-                ),
-            },
-        )?;
-        incoming.set_visibility(self.bank.sheet(id)?.visibility());
-        let mut read_options = self.options.read.clone();
-        read_options.cell_metadata_policy =
-            crabxl_core::CellMetadataReadPolicy::RetainAllReferences;
-        spool.materialize_into(
-            &mut incoming,
-            self.bank.style_catalog(),
-            self.options.resources,
-            read_options,
-            self.bank.epoch(),
-        )?;
-        self.bank.replace_sheet(id, incoming)?;
+                        .sheet
+                        .max_bytes
+                        .min(self.options.resources.max_materialized_bytes),
+                    max_cells: self.options.workbook.sheet.max_cells.min(
+                        self.options
+                            .workbook
+                            .max_cells
+                            .saturating_sub(self.bank.cell_count()),
+                    ),
+                },
+            )?;
+            incoming.set_visibility(self.bank.sheet(id)?.visibility());
+            let mut read_options = self.options.read.clone();
+            read_options.cell_metadata_policy =
+                crabxl_core::CellMetadataReadPolicy::RetainAllReferences;
+            spool.materialize_into(
+                &mut incoming,
+                self.bank.style_catalog(),
+                self.options.resources,
+                read_options,
+                self.bank.epoch(),
+            )?;
+            self.bank.replace_sheet(id, incoming)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.sheets[index].created_spool = Some(spool);
+            return Err(error);
+        }
         self.sheets[index].loaded = true;
         self.rebalance()?;
         Ok(())
