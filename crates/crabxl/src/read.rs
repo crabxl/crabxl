@@ -19,7 +19,7 @@
 
 use crate::reference::{IntoSpan, Span};
 use crate::row::FromRow;
-use crate::value::{Formula, Value, from_core};
+use crate::value::{Formula, Value, store_core_cell};
 use crate::workbook::{OpenOptions, Source};
 use crate::{Error, ErrorKind, Result};
 use crabxl_core::{ColumnIndex, RowIndex};
@@ -187,23 +187,31 @@ impl Rows<'_> {
             return Ok(false);
         }
         row.index = self.buffer.index.get();
-        if self.rows.reuses_text_boxes() {
-            for value in row.values.drain(..) {
-                if let Value::Text(text) = value {
-                    self.rows.recycle_text_box(text.into_arc());
+        if !row.values.is_empty() {
+            if self.rows.reuses_text_boxes() {
+                for value in &mut row.values {
+                    if matches!(value, Value::Text(_))
+                        && let Value::Text(text) = std::mem::replace(value, Value::Blank)
+                    {
+                        self.rows.recycle_text_box(text.into_arc());
+                    }
+                }
+                row.values.clear();
+            } else {
+                for value in &mut row.values {
+                    if matches!(value, Value::Text(_) | Value::RichText(_)) {
+                        self.discard.push(std::mem::replace(value, Value::Blank));
+                    }
+                }
+                row.values.clear();
+                if self.discard.len() >= 4096 {
+                    crabxl_xlsx::drop_on_worker(std::mem::take(&mut self.discard));
                 }
             }
-        } else {
-            self.discard.extend(
-                row.values
-                    .drain(..)
-                    .filter(|value| matches!(value, Value::Text(_) | Value::RichText(_))),
-            );
         }
-        if self.discard.len() >= 4096 {
-            crabxl_xlsx::drop_on_worker(std::mem::take(&mut self.discard));
+        if !row.formulas.is_empty() {
+            row.formulas.clear();
         }
-        row.formulas.clear();
         let (first, width) = match self.columns {
             Some(span) => (span.start, span.count as usize),
             None => (
@@ -215,17 +223,21 @@ impl Rows<'_> {
             ),
         };
         row.first_column = first;
-        row.values.resize(width, Value::Blank);
+        if row.values.capacity() < width {
+            row.values.reserve(width);
+        }
         for cell in self.buffer.cells.drain(..) {
             let column = (cell.address.column.get() - first) as usize;
-            let (value, formula) = from_core(cell.value);
-            if let Some(formula) = formula {
-                if row.formulas.len() < width {
-                    row.formulas.resize(width, None);
-                }
-                row.formulas[column] = Some(formula);
-            }
-            row.values[column] = value;
+            store_core_cell(
+                cell.value,
+                &mut row.values,
+                &mut row.formulas,
+                column,
+                width,
+            );
+        }
+        if self.columns.is_some() && row.values.len() < width {
+            row.values.resize(width, Value::Blank);
         }
         Ok(true)
     }

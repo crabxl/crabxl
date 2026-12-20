@@ -729,6 +729,44 @@ pub(crate) fn from_core(value: CellValue) -> (Value, Option<Formula>) {
     }
 }
 
+/// Append or store one engine cell directly into dense row buffers without
+/// returning a large `(Value, Option<Formula>)` pair on the common scalar path.
+#[inline]
+pub(crate) fn store_core_cell(
+    value: CellValue,
+    values: &mut Vec<Value>,
+    formulas: &mut Vec<Option<Formula>>,
+    column: usize,
+    width: usize,
+) {
+    let val = match value {
+        CellValue::Empty => Value::Blank,
+        CellValue::Boolean(v) => Value::Bool(v),
+        CellValue::Integer(v) => Value::Number(Number(NumberRepr::Integer(v))),
+        CellValue::Number(v) => Value::Number(Number(NumberRepr::Float(v))),
+        CellValue::Text(v) => Value::Text(Text(v)),
+        CellValue::DateTime(v) => Value::Temporal(Temporal(*v)),
+        other => {
+            let (v, formula) = from_core(other);
+            if let Some(formula) = formula {
+                if formulas.len() < width {
+                    formulas.resize(width, None);
+                }
+                formulas[column] = Some(formula);
+            }
+            v
+        }
+    };
+    if column == values.len() {
+        values.push(val);
+    } else if column > values.len() {
+        values.resize(column, Value::Blank);
+        values.push(val);
+    } else {
+        values[column] = val;
+    }
+}
+
 /// The engine value for a cell input. NaN and infinity are rejected because
 /// XLSX cannot store them.
 pub(crate) fn to_core(input: CellInput) -> Result<CellValue> {
