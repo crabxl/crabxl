@@ -9,8 +9,8 @@ pub(super) trait RowSink {
     fn begin(&mut self, index: RowIndex);
     fn clear(&mut self);
     fn len(&self) -> usize;
-    fn capacity(&self) -> usize;
-    fn reserve(&mut self, capacity: usize) -> Result<()>;
+    fn buffer_capacity(&self) -> Option<usize>;
+    fn reserve(&mut self, capacity: usize) -> Result<usize>;
     fn push<R: Read + Seek>(&mut self, rows: &mut Rows<'_, R>, cell: Cell) -> Result<()>;
     fn take_cells<R: Read + Seek>(
         &mut self,
@@ -29,15 +29,16 @@ impl RowSink for Row {
     fn len(&self) -> usize {
         self.cells.len()
     }
-    fn capacity(&self) -> usize {
-        self.cells.capacity()
+    fn buffer_capacity(&self) -> Option<usize> {
+        Some(self.cells.capacity())
     }
-    fn reserve(&mut self, capacity: usize) -> Result<()> {
+    fn reserve(&mut self, capacity: usize) -> Result<usize> {
         self.cells
             .try_reserve_exact(capacity - self.cells.len())
             .map_err(|e| {
                 Error::caused_by(ErrorKind::LimitExceeded, "Cannot allocate row buffer", e)
-            })
+            })?;
+        Ok(self.cells.capacity())
     }
     fn push<R: Read + Seek>(&mut self, _: &mut Rows<'_, R>, cell: Cell) -> Result<()> {
         self.cells.push(cell);
@@ -52,7 +53,6 @@ impl RowSink for Row {
 struct WorksheetRow<'a> {
     sheet: &'a mut crabxl_core::Worksheet,
     len: usize,
-    capacity: usize,
     retained: usize,
 }
 
@@ -60,17 +60,15 @@ impl RowSink for WorksheetRow<'_> {
     fn begin(&mut self, _: RowIndex) {}
     fn clear(&mut self) {
         self.len = 0;
-        self.capacity = 0;
     }
     fn len(&self) -> usize {
         self.len
     }
-    fn capacity(&self) -> usize {
-        self.capacity
+    fn buffer_capacity(&self) -> Option<usize> {
+        None
     }
-    fn reserve(&mut self, capacity: usize) -> Result<()> {
-        self.capacity = capacity;
-        Ok(())
+    fn reserve(&mut self, _: usize) -> Result<usize> {
+        Ok(self.len + 1)
     }
     fn push<R: Read + Seek>(&mut self, rows: &mut Rows<'_, R>, cell: Cell) -> Result<()> {
         let retained = self.retained;
@@ -88,7 +86,6 @@ impl RowSink for WorksheetRow<'_> {
         rows: &mut Rows<'_, R>,
         cells: Vec<Cell>,
     ) -> Result<()> {
-        self.capacity = cells.capacity();
         for cell in cells {
             self.push(rows, cell)?;
         }
@@ -106,7 +103,6 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         let mut row = WorksheetRow {
             sheet,
             len: 0,
-            capacity: 0,
             retained,
         };
         self.set_aggregate_retained(retained.saturating_add(row.sheet.charged_bytes()))?;

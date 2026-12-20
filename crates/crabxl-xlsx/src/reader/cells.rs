@@ -184,8 +184,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             }
             let count = parsed.cells.len();
             let payload = self.row_payload_bytes.saturating_add(parsed.payload);
-            // push_cell's capacity never exceeds this, so it could not fail.
-            let capacity = row.capacity().max(count.saturating_mul(2)).max(16);
+            let capacity = parsed.cells.capacity();
             if parsed.unresolved.is_empty()
                 && row.len() == 0
                 && count <= self.limits.max_row_cells
@@ -459,14 +458,15 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         let payload = self
             .row_payload_bytes
             .saturating_add(cell.value.heap_bytes());
-        if row.len() == row.capacity() {
+        let mut slots = row.buffer_capacity().unwrap_or(row.len() + 1);
+        if row.len() == slots {
             let max_capacity = self
                 .limits
                 .max_row_bytes
                 .saturating_sub(size_of::<Row>())
                 .saturating_sub(payload)
                 / size_of::<Cell>();
-            let wanted = (row.capacity().saturating_mul(2))
+            let wanted = (slots.saturating_mul(2))
                 .max(16)
                 .min(self.limits.max_row_cells)
                 .min(max_capacity);
@@ -475,9 +475,11 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                     .limit("Row byte limit exceeded")
                     .with_cell(cell.address));
             }
-            row.reserve(wanted)?;
+            slots = row.reserve(wanted)?;
         }
-        if size_of::<Row>() + row.capacity() * size_of::<Cell>() + payload
+        if size_of::<Row>()
+            .saturating_add(slots.saturating_mul(size_of::<Cell>()))
+            .saturating_add(payload)
             > self.limits.max_row_bytes
         {
             return Err(self

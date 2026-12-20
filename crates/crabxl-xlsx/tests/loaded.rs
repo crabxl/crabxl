@@ -2499,6 +2499,50 @@ fn direct_materialization_keeps_sparse_cells_and_empty_rows() {
 }
 
 #[test]
+fn direct_materialization_charges_only_used_slots_in_a_mixed_row() {
+    let mut input = parts(source(0, false));
+    let sheet = input.get_mut("xl/worksheets/sheet1.xml").unwrap();
+    let xml = String::from_utf8(std::mem::take(sheet)).unwrap();
+    let start = xml.find("<sheetData>").unwrap() + "<sheetData>".len();
+    let end = xml.find("</sheetData>").unwrap();
+    let value = "x".repeat(16 * size_of::<Cell>());
+    let text = CellValue::text(value.as_str());
+    *sheet = format!(
+        "{}<row r=\"1\"><c r=\"A1\"><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><v>2</v></c><c r=\"B2\" t=\"inlineStr\"><is><t>{value}</t></is></c></row>{}",
+        &xml[..start],
+        &xml[end..],
+    )
+    .into_bytes();
+    let input = package(input);
+    let limit = size_of::<Row>() + 2 * size_of::<Cell>() + text.heap_bytes();
+    for max_row_bytes in [limit, limit - 1] {
+        let mut book = LoadedWorkbook::with_options(
+            Cursor::new(input.clone()),
+            LoadOptions {
+                resources: crabxl_core::ResourceLimits {
+                    max_row_bytes,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = book.sheet_id("First").unwrap();
+        if max_row_bytes == limit {
+            let sheet = book.sheet(id).unwrap();
+            assert_eq!(sheet.len(), 3);
+            assert_eq!(sheet.get("B2".parse().unwrap()).unwrap().value, text);
+        } else {
+            for _ in 0..2 {
+                let error = book.sheet(id).err().unwrap();
+                assert_eq!(error.kind(), ErrorKind::LimitExceeded);
+                assert!(error.message().contains("Row byte limit"));
+            }
+        }
+    }
+}
+
+#[test]
 fn one_memory_limit_bounds_loading_a_sheet() {
     let bytes = source(2_000, true);
     let small = LoadedWorkbook::with_options(
