@@ -81,6 +81,14 @@ impl CreatedSheetSpool {
         self.epoch
     }
 
+    pub(crate) fn set_epoch(&mut self, epoch: DateEpoch) {
+        self.epoch = epoch;
+    }
+
+    pub(crate) fn has_dates(&self) -> bool {
+        self.date_styles.iter().any(Option::is_some)
+    }
+
     pub(crate) fn is_open(&self) -> bool {
         matches!(self.state, CreatedSpoolState::Open(_))
     }

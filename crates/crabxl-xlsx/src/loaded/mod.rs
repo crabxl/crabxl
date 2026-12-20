@@ -816,9 +816,8 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             let id = source.id;
             let sheet = self.bank.sheet(id)?;
             let eligible = spool.level() == target_level
-                && spool.epoch() == self.bank.epoch()
+                && (!spool.has_dates() || (spool.epoch() == self.bank.epoch() && !iso_dates))
                 && !data_only
-                && !iso_dates
                 && source
                     .features
                     .as_ref()

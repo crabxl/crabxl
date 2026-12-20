@@ -639,8 +639,12 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         #[cfg(not(target_arch = "wasm32"))]
         if epoch != self.bank.epoch() || iso_dates {
             for index in 0..self.sheets.len() {
-                if self.sheets[index].created_spool.is_some() {
-                    self.materialize_created_spool(index)?;
+                if let Some(spool) = self.sheets[index].created_spool.as_mut() {
+                    if spool.has_dates() {
+                        self.materialize_created_spool(index)?;
+                    } else {
+                        spool.set_epoch(epoch);
+                    }
                 }
             }
         }
