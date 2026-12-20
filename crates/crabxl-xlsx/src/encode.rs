@@ -335,6 +335,13 @@ impl<'a> From<&'a crabxl_core::Cell> for CellView<'a> {
         }
     }
 }
+fn encode_io_error(error: io::Error) -> Error {
+    Error::caused_by(
+        ErrorKind::LimitExceeded,
+        "Cannot encode worksheet row",
+        error,
+    )
+}
 /// A value with no metadata, storage type, formula or styled/ISO date: the
 /// general path's checks reduce to `validate` and its bytes to `write`.
 #[derive(Clone, Copy)]
@@ -370,6 +377,183 @@ impl<'a> Plain<'a> {
             }
             _ => return None,
         })
+    }
+    /// Validate and encode this plain cell in a single pass.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_write(
+        self,
+        buffer: &mut RowBuffer,
+        address: crabxl_core::CellAddress,
+        row: &[u8],
+        omit_ref: bool,
+        style: u32,
+        policy: crate::NonFiniteWritePolicy,
+        maximum_cell: usize,
+        epoch: crabxl_core::DateEpoch,
+        date_styles: DateStyleIds,
+    ) -> Result<()> {
+        let mut date_serial = 0.0f64;
+        let mut text_flags = (false, false);
+        match self {
+            Self::Number(number)
+                if !number.is_finite() && policy == crate::NonFiniteWritePolicy::Reject =>
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "Cannot write a non-finite number under Reject policy",
+                )
+                .with_cell(address));
+            }
+            Self::Text(text) => {
+                if text.len() > maximum_cell || text.len() > 32767 && text.chars().count() > 32767 {
+                    return Err(Error::new(
+                        ErrorKind::LimitExceeded,
+                        "Text exceeds the configured or worksheet character limit",
+                    )
+                    .with_cell(address));
+                }
+                let bytes = text.as_bytes();
+                let mut preserve = bytes
+                    .first()
+                    .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                    || bytes
+                        .last()
+                        .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+                let mut needs_escape = false;
+                let mut has_ef = false;
+                for &byte in bytes {
+                    if byte < b' ' {
+                        match byte {
+                            b'\t' | b'\n' => preserve = true,
+                            b'\r' => {
+                                preserve = true;
+                                needs_escape = true;
+                            }
+                            _ => {
+                                return Err(Error::new(
+                                    ErrorKind::InvalidData,
+                                    "Text contains a character forbidden by XML 1.0",
+                                )
+                                .with_cell(address));
+                            }
+                        }
+                    } else if matches!(byte, b'&' | b'<' | b'>' | b'_') {
+                        needs_escape = true;
+                    } else if byte == 0xEF {
+                        has_ef = true;
+                    }
+                }
+                if has_ef {
+                    validate_xml_text(text).map_err(|error| error.with_cell(address))?;
+                }
+                text_flags = (preserve, needs_escape);
+            }
+            Self::Date(date) => {
+                date_serial = date
+                    .serial_in(epoch)
+                    .map_err(|error| error.with_cell(address))?;
+            }
+            _ => {}
+        }
+        let room = match self {
+            Self::Text(text) => text.len().saturating_mul(7),
+            _ => 32,
+        }
+        .saturating_add(96);
+        let data = &mut buffer.data;
+        if room > buffer.maximum.saturating_sub(data.len()) {
+            let mut exact = RowBuffer {
+                data: std::mem::take(data),
+                maximum: buffer.maximum,
+            };
+            let result = self.write_unbounded(
+                &mut exact,
+                address,
+                row,
+                omit_ref,
+                style,
+                epoch,
+                date_styles,
+            );
+            buffer.data = exact.data;
+            return result.map_err(encode_io_error);
+        }
+        if data.capacity() - data.len() < room {
+            let wanted = (data.capacity().saturating_mul(2))
+                .max(256)
+                .max(data.len() + room)
+                .min(buffer.maximum);
+            data.try_reserve_exact(wanted - data.len())
+                .map_err(|error| encode_io_error(io::Error::other(error)))?;
+        }
+        if omit_ref {
+            data.extend_from_slice(b"<c");
+        } else {
+            let (letters, start) = column_letters(address.column.get());
+            data.extend_from_slice(b"<c r=\"");
+            data.extend_from_slice(&letters[start..]);
+            data.extend_from_slice(row);
+            data.push(b'"');
+        }
+        let effective_style = match self {
+            Self::Date(date) => date_styles.for_kind(date.kind()).get(),
+            _ => style,
+        };
+        if effective_style != 0 {
+            data.extend_from_slice(b" s=\"");
+            let mut buf = itoa::Buffer::new();
+            data.extend_from_slice(buf.format(effective_style).as_bytes());
+            data.push(b'"');
+        }
+        match self {
+            Self::Empty => data.extend_from_slice(b"></c>"),
+            Self::Text(text) => {
+                let (preserve, needs_escape) = text_flags;
+                if preserve {
+                    data.extend_from_slice(b" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                } else {
+                    data.extend_from_slice(b" t=\"inlineStr\"><is><t>");
+                }
+                if !needs_escape {
+                    data.extend_from_slice(text.as_bytes());
+                } else {
+                    write_xstring_vec_escaped(data, text.as_bytes());
+                }
+                data.extend_from_slice(b"</t></is></c>");
+            }
+            Self::Boolean(value) => data.extend_from_slice(if value {
+                b" t=\"b\"><v>1</v></c>"
+            } else {
+                b" t=\"b\"><v>0</v></c>"
+            }),
+            Self::Integer(value) => {
+                data.extend_from_slice(b"><v>");
+                let mut buf = itoa::Buffer::new();
+                data.extend_from_slice(buf.format(value).as_bytes());
+                data.extend_from_slice(b"</v></c>");
+            }
+            Self::Number(value) => {
+                data.extend_from_slice(b"><v>");
+                if value.is_finite() {
+                    write_float(data, value).map_err(encode_io_error)?;
+                }
+                data.extend_from_slice(b"</v></c>");
+            }
+            Self::Date(_) => {
+                data.extend_from_slice(b"><v>");
+                if date_serial.fract() == 0.0 && date_serial.abs() < 9_007_199_254_740_992.0 {
+                    let mut buf = itoa::Buffer::new();
+                    data.extend_from_slice(buf.format(date_serial as i64).as_bytes());
+                } else if date_serial.fract() == 0.0 {
+                    write!(data, "{date_serial:.0}").map_err(encode_io_error)?;
+                } else {
+                    write_float(data, date_serial).map_err(encode_io_error)?;
+                }
+                data.extend_from_slice(b"</v></c>");
+            }
+        }
+        Ok(())
     }
     /// The checks `validate_non_finite` and `validate_value` make for this value.
     #[inline]
@@ -678,6 +862,76 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             .is_none();
     let style_count = styles.len();
     buffer.data.clear();
+    // Single-pass fast path for rows made entirely of Plain cells: validates and
+    // encodes in one pass without interning any derived styles. Falls back to
+    // the two-pass path immediately if any cell is non-plain.
+    {
+        let mut row_number = itoa::Buffer::new();
+        let row_digits = row_number.format(index.get() + 1).as_bytes();
+        let header_result = (|| -> io::Result<()> {
+            buffer.write_all(b"<row r=\"")?;
+            buffer.write_all(row_digits)?;
+            buffer.write_all(b"\"")?;
+            if let Some(dimension) = dimension {
+                crate::dimension_codec::write_row_attributes(buffer, dimension)?;
+            }
+            buffer.write_all(b">")
+        })();
+        if let Err(error) = header_result {
+            return Err(encode_io_error(error));
+        }
+        let mut expected_column = 0u32;
+        let mut count = 0usize;
+        let mut all_plain = true;
+        for cell in cells.clone() {
+            count += 1;
+            if count > maximum_cells {
+                return Err(Error::new(
+                    ErrorKind::LimitExceeded,
+                    "Writer row cell count limit exceeded",
+                ));
+            }
+            let column = cell.address.column.get();
+            if cell.address.row != index || column < expected_column {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "Writer cell coordinates must be ordered within their row",
+                )
+                .with_cell(cell.address));
+            }
+            let omit_ref = column == expected_column;
+            expected_column = column + 1;
+            let style_id = cell.style.get();
+            if style_id as usize >= style_count {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "Cell references an unregistered style",
+                )
+                .with_cell(cell.address));
+            }
+            if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles) {
+                plain.validate_and_write(
+                    buffer,
+                    cell.address,
+                    row_digits,
+                    omit_ref,
+                    style_id,
+                    non_finite,
+                    maximum_cell,
+                    epoch,
+                    date_styles,
+                )?;
+            } else {
+                all_plain = false;
+                break;
+            }
+        }
+        if all_plain {
+            buffer.write_all(b"</row>").map_err(encode_io_error)?;
+            return Ok(count);
+        }
+        buffer.data.clear();
+    }
     let mut next_column = 0;
     let mut count = 0;
     let mut has_styled_dates = false;
