@@ -95,6 +95,16 @@ impl CreatedSheetSpool {
         }
     }
 
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match &self.state {
+            CreatedSpoolState::Open(spool) => {
+                size_of::<DeflateSpool>().saturating_add(spool.retained_bytes())
+            }
+            CreatedSpoolState::Finalized { memory, .. } => memory.as_ref().map_or(0, Vec::capacity),
+            CreatedSpoolState::Transitioning => 0,
+        }
+    }
+
     pub(crate) fn next_row(&self) -> u32 {
         self.next_row
     }

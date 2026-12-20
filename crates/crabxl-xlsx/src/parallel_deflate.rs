@@ -369,6 +369,13 @@ impl DeflateBacking {
             Self::Transitioning => Err(io::Error::other("Deflate spool is unavailable")),
         }
     }
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Memory { bytes, .. } => bytes.capacity(),
+            Self::File(_) => 64 * 1024,
+            Self::Transitioning => 0,
+        }
+    }
 }
 
 /// Single-threaded raw-deflate spool writing directly into a one-entry temporary ZIP.
@@ -428,6 +435,12 @@ impl DeflateSpool {
     }
     pub(crate) fn size(&self) -> u64 {
         self.size
+    }
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.in_buf
+            .capacity()
+            .saturating_add(self.scratch.capacity())
+            .saturating_add(self.output.retained_bytes())
     }
     pub(crate) fn take_in_buf(&mut self, min_spare: usize) -> io::Result<Vec<u8>> {
         if self.in_buf.capacity() - self.in_buf.len() < min_spare {

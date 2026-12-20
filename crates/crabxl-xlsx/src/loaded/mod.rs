@@ -317,7 +317,17 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             .saturating_add(
                 self.sheets
                     .iter()
-                    .map(|sheet| sheet.name.len())
+                    .map(|sheet| {
+                        let base = sheet.name.len();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let spool = sheet
+                            .created_spool
+                            .as_ref()
+                            .map_or(0, created_spool::CreatedSheetSpool::retained_bytes);
+                        #[cfg(target_arch = "wasm32")]
+                        let spool = 0;
+                        base.saturating_add(spool)
+                    })
                     .sum::<usize>(),
             )
     }

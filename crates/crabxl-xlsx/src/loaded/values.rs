@@ -476,6 +476,11 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         let spool = created_spool::CreatedSheetSpool::start(None, self.bank.epoch())?;
         self.sheets[index].created_spool = Some(spool);
         self.sheets[index].loaded = false;
+        if self.rebalance().is_err() {
+            self.sheets[index].created_spool = None;
+            self.sheets[index].loaded = true;
+            return Ok(None);
+        }
         Ok(Some(index))
     }
 
@@ -568,6 +573,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             ));
         };
         let date_styles = *spool.date_styles();
+        let before_bytes = spool.retained_bytes();
         let row = spool.append_row_with(
             styles,
             encoding,
@@ -594,6 +600,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 Ok(())
             },
         )?;
+        let after_bytes = spool.retained_bytes();
+        if after_bytes > before_bytes {
+            self.rebalance()?;
+        }
         self.editor.created_values_dirty(id);
         Ok(Some(row))
     }
@@ -642,6 +652,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
             };
             let date_styles = *spool.date_styles();
             let row_number = spool.next_row();
+            let before_bytes = spool.retained_bytes();
             let mut missing = None;
             let result = spool.append_row_with(
                 styles,
@@ -651,8 +662,12 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 limits.max_row_cells,
                 |cells| f(cells, row_number, &date_styles, &mut missing),
             );
+            let after_bytes = spool.retained_bytes();
             match result {
                 Ok(row) => {
+                    if after_bytes > before_bytes {
+                        self.rebalance()?;
+                    }
                     self.editor.created_values_dirty(id);
                     return Ok(Some(row));
                 }
