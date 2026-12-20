@@ -1,7 +1,7 @@
 //! Integration tests for created-sheet append-only spooling and lazy materialization.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use crabxl::features::Hyperlink;
+use crabxl::features::{DefinedName, Hyperlink};
 use crabxl::style::{Font, Style};
 use crabxl::{
     CellInput, Error, ErrorKind, ErrorValue, Formula, OpenOptions, SaveOptions, Temporal,
@@ -307,4 +307,115 @@ fn large_spool_spilling_to_disk_saves_and_materializes() {
     let mut sheet = after.worksheet("Spill").unwrap();
     assert_eq!(sheet.value("A12345").unwrap(), Value::from(999_999_i64));
     assert_eq!(sheet.value("A25000").unwrap(), Value::from(24_999_i64));
+}
+
+#[test]
+fn read_side_apis_materialize_or_answer_correctly_on_spooled_created_sheets() {
+    // 1. used_range (max_row / max_column / dimensions) directly after spooling
+    {
+        let mut book = Workbook::new().unwrap();
+        let mut sheet = book.add_worksheet("Dim").unwrap();
+        sheet
+            .append_row_with(|row| {
+                row.integer(1)?;
+                row.text("a")?;
+                row.number(1.5)
+            })
+            .unwrap();
+        sheet
+            .append_row_with(|row| {
+                row.integer(2)?;
+                row.text("b")?;
+                row.number(2.5)
+            })
+            .unwrap();
+        let used = sheet.used_range().unwrap().unwrap();
+        assert_eq!(used.to_string(), "A1:C2");
+        assert_eq!(sheet.row_height("1").unwrap(), None);
+        assert_eq!(sheet.column_width("A").unwrap(), None);
+    }
+
+    // 2. values() / rows_as() (iter_rows) and cell() / style() directly after spooling
+    {
+        let mut book = Workbook::new().unwrap();
+        let mut sheet = book.add_worksheet("Iter").unwrap();
+        for i in 1..=4_i64 {
+            sheet
+                .append_row_with(|row| {
+                    row.integer(i)?;
+                    row.text("x")
+                })
+                .unwrap();
+        }
+        let rows: Vec<(i64, String)> = sheet.rows_as("A1:B4").unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "x".into()),
+                (2, "x".into()),
+                (3, "x".into()),
+                (4, "x".into()),
+            ]
+        );
+        let cell = sheet.cell("A3").unwrap();
+        assert_eq!(cell.value, Value::from(3_i64));
+        assert_eq!(cell.formula, None);
+    }
+
+    // 3. copy_worksheet() directly after spooling with zero prior reads on source
+    {
+        let mut book = Workbook::new().unwrap();
+        {
+            let mut sheet = book.add_worksheet("Src").unwrap();
+            for i in 0..5_i64 {
+                sheet
+                    .append_row_with(|row| {
+                        row.integer(i * 10)?;
+                        row.text("copied")
+                    })
+                    .unwrap();
+            }
+        }
+        {
+            let mut copy = book.copy_worksheet("Src", "Dst").unwrap();
+            assert_eq!(copy.used_range().unwrap().unwrap().to_string(), "A1:B5");
+            assert_eq!(copy.value("A1").unwrap(), Value::from(0_i64));
+            assert_eq!(copy.value("A5").unwrap(), Value::from(40_i64));
+            assert_eq!(copy.value("B5").unwrap(), Value::Text("copied".into()));
+        }
+        let mut reopened = reopen(&mut book);
+        let mut copy = reopened.worksheet("Dst").unwrap();
+        assert_eq!(copy.value("A5").unwrap(), Value::from(40_i64));
+    }
+
+    // 4. defined_names() + calculate() referencing a spooled created sheet
+    #[cfg(feature = "calc")]
+    {
+        let mut book = Workbook::new().unwrap();
+        {
+            let mut data = book.add_worksheet("Data").unwrap();
+            for v in [10_i64, 20, 30] {
+                data.append_row_with(|row| row.integer(v)).unwrap();
+            }
+        }
+        book.add_defined_name(DefinedName::new("MyTotal", "Data!$A$1:$A$3").unwrap())
+            .unwrap();
+        assert_eq!(book.defined_names().unwrap().len(), 1);
+        {
+            let mut summary = book.add_worksheet("Summary").unwrap();
+            summary.set_formula("A1", "SUM(Data!A1:A3)").unwrap();
+            summary.set_formula("A2", "SUM(MyTotal)").unwrap();
+        }
+        book.calculate().unwrap();
+        {
+            let mut summary = book.worksheet("Summary").unwrap();
+            assert_eq!(summary.value("A1").unwrap(), Value::from(60.0));
+            assert_eq!(summary.value("A2").unwrap(), Value::from(60.0));
+        }
+        let mut reopened = reopen(&mut book);
+        let mut summary = reopened.worksheet("Summary").unwrap();
+        assert_eq!(summary.value("A1").unwrap(), Value::from(60.0));
+        assert_eq!(summary.value("A2").unwrap(), Value::from(60.0));
+        assert_eq!(reopened.defined_names().unwrap().len(), 1);
+    }
 }
