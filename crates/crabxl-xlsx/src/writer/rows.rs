@@ -9,6 +9,13 @@ impl WorkbookWriter {
     /// Write a complete sparse row. Validate/encode before spooling so invalid
     /// rows and budget failures do not partly commit worksheet content.
     pub fn write_row(&mut self, row: &Row) -> Result<()> {
+        let active = self
+            .active
+            .as_ref()
+            .ok_or_else(|| state("No active worksheet"))?;
+        if active.dimensions.rows().is_empty() {
+            return self.write_cells_with_dimension(row.index, row.cells.iter(), None);
+        }
         loop {
             let active = self
                 .active
@@ -318,10 +325,11 @@ impl WorkbookWriter {
                 .options
                 .compression_level
                 .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
-            if let Err(error) = active
-                .output
-                .upgrade_to_deflate(level, self.options.buffer_bytes)
-            {
+            if let Err(error) = active.output.upgrade_to_deflate(
+                level,
+                self.options.buffer_bytes,
+                self.options.max_temp_bytes,
+            ) {
                 self.poisoned = true;
                 return Err(
                     io_error("Cannot start compressed worksheet spool", error).with_part(part())
@@ -410,10 +418,11 @@ impl WorkbookWriter {
             .take()
             .ok_or_else(|| state("No active worksheet"))?;
         #[cfg(not(target_arch = "wasm32"))]
-        let (file, compressed_level) = active.output.finish().map_err(|error| {
-            self.poisoned = true;
-            io_error("Cannot flush worksheet temporary file", error)
-        })?;
+        let (file, compressed_memory, compressed_level) =
+            active.output.finish().map_err(|error| {
+                self.poisoned = true;
+                io_error("Cannot flush worksheet temporary file", error)
+            })?;
         #[cfg(target_arch = "wasm32")]
         let file = active.output.finish().map_err(|error| {
             self.poisoned = true;
@@ -426,6 +435,8 @@ impl WorkbookWriter {
             file,
             #[cfg(not(target_arch = "wasm32"))]
             compressed_level,
+            #[cfg(not(target_arch = "wasm32"))]
+            compressed_memory,
             visibility: active.visibility,
             relationships: active.relationships,
             relationship_spool,

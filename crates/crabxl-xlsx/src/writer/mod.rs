@@ -150,6 +150,8 @@ struct StoredSheet {
     file: NamedSpool,
     #[cfg(not(target_arch = "wasm32"))]
     compressed_level: Option<u8>,
+    #[cfg(not(target_arch = "wasm32"))]
+    compressed_memory: Option<Vec<u8>>,
     visibility: crabxl_core::SheetVisibility,
     relationships: Option<Vec<u8>>,
     relationship_spool: Option<NamedSpool>,
@@ -202,13 +204,15 @@ impl SheetOutput {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn finish(self) -> io::Result<(NamedSpool, Option<u8>)> {
+    fn finish(self) -> io::Result<(NamedSpool, Option<Vec<u8>>, Option<u8>)> {
         match self {
             Self::Raw(raw) => raw
                 .into_inner()
-                .map(|file| (file, None))
+                .map(|file| (file, None, None))
                 .map_err(io::IntoInnerError::into_error),
-            Self::Deflate(spool) => spool.finish().map(|(file, level)| (file, Some(level))),
+            Self::Deflate(spool) => spool
+                .finish()
+                .map(|(file, memory, level)| (file, memory, Some(level))),
             Self::Transitioning => Err(io::Error::other("Worksheet spool is unavailable")),
         }
     }
@@ -219,7 +223,12 @@ impl SheetOutput {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn upgrade_to_deflate(&mut self, level: u8, buffer_bytes: usize) -> io::Result<()> {
+    fn upgrade_to_deflate(
+        &mut self,
+        level: u8,
+        buffer_bytes: usize,
+        max_temp_bytes: u64,
+    ) -> io::Result<()> {
         use std::io::Read;
         if !matches!(self, Self::Raw(_)) {
             return Ok(());
@@ -233,7 +242,8 @@ impl SheetOutput {
         file.read_to_end(&mut header)?;
         file.rewind()?;
         file.set_spool_len(0)?;
-        let mut spool = crate::parallel_deflate::DeflateSpool::new(file, level, buffer_bytes)?;
+        let mut spool =
+            crate::parallel_deflate::DeflateSpool::new(file, level, buffer_bytes, max_temp_bytes)?;
         spool.write_all(&header)?;
         *self = Self::Deflate(Box::new(spool));
         Ok(())

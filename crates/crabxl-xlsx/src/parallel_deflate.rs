@@ -284,11 +284,81 @@ fn central_directory(crc: u32, compressed: u64, size: u64, header: u64) -> Vec<u
     out
 }
 
+enum DeflateBacking {
+    Memory {
+        bytes: Vec<u8>,
+        file: crate::spool::NamedSpool,
+        buffer_bytes: usize,
+        limit: usize,
+    },
+    File(BufWriter<crate::spool::NamedSpool>),
+    Transitioning,
+}
+impl DeflateBacking {
+    fn path_bytes(&self) -> usize {
+        use crate::spool::NamedSpoolExt;
+        match self {
+            Self::Memory { file, .. } => file.path_bytes(),
+            Self::File(output) => output.get_ref().path_bytes(),
+            Self::Transitioning => 0,
+        }
+    }
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Memory { bytes, .. } => bytes.capacity(),
+            Self::File(output) => output.capacity(),
+            Self::Transitioning => 0,
+        }
+    }
+    fn into_file(self) -> crate::spool::NamedSpool {
+        match self {
+            Self::Memory { file, .. } => file,
+            Self::File(output) => output.into_parts().0,
+            Self::Transitioning => unreachable!("DeflateBacking left transitioning"),
+        }
+    }
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Memory { bytes, limit, .. } if bytes.len() + data.len() <= *limit => {
+                bytes.extend_from_slice(data);
+                Ok(())
+            }
+            Self::Memory { .. } => {
+                let Self::Memory {
+                    bytes,
+                    file,
+                    buffer_bytes,
+                    ..
+                } = std::mem::replace(self, Self::Transitioning)
+                else {
+                    unreachable!()
+                };
+                let mut output =
+                    BufWriter::with_capacity(buffer_bytes.clamp(64 * 1024, 256 * 1024), file);
+                output.write_all(&bytes)?;
+                output.write_all(data)?;
+                *self = Self::File(output);
+                Ok(())
+            }
+            Self::File(output) => output.write_all(data),
+            Self::Transitioning => Err(io::Error::other("Deflate spool is unavailable")),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Memory { .. } => Ok(()),
+            Self::File(output) => output.flush(),
+            Self::Transitioning => Err(io::Error::other("Deflate spool is unavailable")),
+        }
+    }
+}
+
 /// Single-threaded raw-deflate spool writing directly into a one-entry temporary ZIP.
-/// Avoids writing uncompressed XML to disk and reading it back during `finish()`.
+/// Keeps compressed output in memory up to `MEMORY_LIMIT` (spilling to disk beyond that),
+/// avoiding disk round-trips for small/medium sheets while keeping RSS bounded on large ones.
 pub(crate) struct DeflateSpool {
     compress: flate2::Compress,
-    output: BufWriter<crate::spool::NamedSpool>,
+    output: DeflateBacking,
     in_buf: Vec<u8>,
     scratch: Vec<u8>,
     crc: crc32fast::Hasher,
@@ -297,20 +367,32 @@ pub(crate) struct DeflateSpool {
     header: u64,
 }
 impl DeflateSpool {
-    const IN_CHUNK: usize = 64 * 1024;
+    const IN_CHUNK: usize = 256 * 1024;
+    const MEMORY_LIMIT: usize = 8 * 1024 * 1024;
     pub(crate) fn new(
-        mut file: crate::spool::NamedSpool,
+        file: crate::spool::NamedSpool,
         level: u8,
         buffer_bytes: usize,
+        max_temp_bytes: u64,
     ) -> io::Result<Self> {
         let header = local_header(0, 0, 0).len() as u64;
-        file.write_all(&vec![0u8; header as usize])?;
-        let output = BufWriter::with_capacity(buffer_bytes.clamp(64 * 1024, 256 * 1024), file);
+        let limit = Self::MEMORY_LIMIT.min(max_temp_bytes.min(usize::MAX as u64) as usize);
+        let mut bytes = Vec::with_capacity(256 * 1024);
+        bytes.resize(header as usize, 0);
+        let mut output = DeflateBacking::Memory {
+            bytes,
+            file,
+            buffer_bytes,
+            limit,
+        };
+        if limit < header as usize {
+            output.write_all(&[])?;
+        }
         Ok(Self {
             compress: flate2::Compress::new(flate2::Compression::new(u32::from(level)), false),
             output,
             in_buf: Vec::with_capacity(Self::IN_CHUNK),
-            scratch: Vec::with_capacity(64 * 1024),
+            scratch: Vec::with_capacity(128 * 1024),
             crc: crc32fast::Hasher::new(),
             size: 0,
             level,
@@ -318,14 +400,13 @@ impl DeflateSpool {
         })
     }
     pub(crate) fn path_bytes(&self) -> usize {
-        use crate::spool::NamedSpoolExt;
-        self.output.get_ref().path_bytes()
+        self.output.path_bytes()
     }
     pub(crate) fn capacity(&self) -> usize {
         self.output.capacity() + self.in_buf.capacity() + self.scratch.capacity()
     }
     pub(crate) fn into_file(self) -> crate::spool::NamedSpool {
-        self.output.into_parts().0
+        self.output.into_file()
     }
     fn flush_in_buf(&mut self) -> io::Result<()> {
         if self.in_buf.is_empty() {
@@ -363,8 +444,8 @@ impl DeflateSpool {
             }
         }
     }
-    /// Finalize the one-entry ZIP in-place and return `(file, level)`.
-    pub(crate) fn finish(mut self) -> io::Result<(crate::spool::NamedSpool, u8)> {
+    /// Finalize the one-entry ZIP and return `(file, optional_in_memory_zip, level)`.
+    pub(crate) fn finish(mut self) -> io::Result<(crate::spool::NamedSpool, Option<Vec<u8>>, u8)> {
         self.flush_in_buf()?;
         self.pump(&[], flate2::FlushCompress::Finish)?;
         if !self.scratch.is_empty() {
@@ -374,15 +455,49 @@ impl DeflateSpool {
         let compressed = self.compress.total_out();
         let crc = self.crc.finalize();
         let central = central_directory(crc, compressed, self.size, self.header);
-        self.output.write_all(&central)?;
-        self.output.flush()?;
-        let mut file = self
-            .output
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&local_header(crc, compressed, self.size))?;
-        Ok((file, self.level))
+        let header_bytes = local_header(crc, compressed, self.size);
+        match self.output {
+            DeflateBacking::Memory {
+                mut bytes, file, ..
+            } => {
+                bytes[..header_bytes.len()].copy_from_slice(&header_bytes);
+                bytes.extend_from_slice(&central);
+                Ok((file, Some(bytes), self.level))
+            }
+            DeflateBacking::File(mut output) => {
+                output.write_all(&central)?;
+                output.flush()?;
+                let mut file = output
+                    .into_inner()
+                    .map_err(io::IntoInnerError::into_error)?;
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(&header_bytes)?;
+                Ok((file, None, self.level))
+            }
+            DeflateBacking::Transitioning => Err(io::Error::other("Deflate spool is unavailable")),
+        }
+    }
+    /// Copy an in-memory finalized one-entry ZIP into `zip` without disk I/O.
+    pub(crate) fn copy_memory_into_zip<W: Write + Seek>(
+        bytes: &[u8],
+        compressed_level: u8,
+        target_level: u8,
+        zip: &mut ZipWriter<W>,
+        name: &str,
+        options: zip::write::SimpleFileOptions,
+    ) -> io::Result<()> {
+        let mut archive = ZipArchive::new(io::Cursor::new(bytes)).map_err(io::Error::other)?;
+        if compressed_level == target_level {
+            let entry = archive.by_index_raw(0).map_err(io::Error::other)?;
+            zip.raw_copy_file_rename(entry, name)
+                .map_err(io::Error::other)
+        } else {
+            let mut entry = archive.by_index(0).map_err(io::Error::other)?;
+            let size = entry.size();
+            zip.start_file(name, options.large_file(size >= u64::from(u32::MAX)))
+                .map_err(io::Error::other)?;
+            io::copy(&mut entry, zip).map(|_| ())
+        }
     }
     /// Copy the finalized one-entry ZIP into `zip` without re-compressing when
     /// `compressed_level == target_level`, or transparently re-encode if the level changed.
@@ -517,62 +632,90 @@ mod tests {
         for i in 0..20_000u32 {
             data.extend_from_slice(format!("<row r=\"{i}\"><c><v>{i}</v></c></row>").as_bytes());
         }
-        let file = crate::spool::named(None, Some("crabxl-test-")).unwrap();
-        let mut spool = DeflateSpool::new(file, 1, 64 * 1024).unwrap();
-        for chunk in data.chunks(311) {
-            spool.write_all(chunk).unwrap();
+        // Test both in-memory (unbounded) and disk-spill (tiny limit) backings.
+        for (limit, expect_memory) in [(u64::MAX, true), (1024u64, false)] {
+            let file = crate::spool::named(None, Some("crabxl-test-")).unwrap();
+            let mut spool = DeflateSpool::new(file, 1, 64 * 1024, limit).unwrap();
+            for chunk in data.chunks(311) {
+                spool.write_all(chunk).unwrap();
+            }
+            let (mut finished, memory, level) = spool.finish().unwrap();
+            assert_eq!(level, 1);
+            assert_eq!(memory.is_some(), expect_memory);
+
+            // Same level: raw_copy_file_rename path.
+            let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1));
+            if let Some(mem) = memory.as_deref() {
+                DeflateSpool::copy_memory_into_zip(
+                    mem,
+                    level,
+                    1,
+                    &mut zip,
+                    "xl/worksheets/sheet1.xml",
+                    opts,
+                )
+                .unwrap();
+            } else {
+                DeflateSpool::copy_into_zip(
+                    &mut finished,
+                    level,
+                    1,
+                    &mut zip,
+                    "xl/worksheets/sheet1.xml",
+                    opts,
+                    64 * 1024,
+                )
+                .unwrap();
+            }
+            let bytes = zip.finish().unwrap().into_inner();
+            let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+            let mut read = Vec::new();
+            archive
+                .by_name("xl/worksheets/sheet1.xml")
+                .unwrap()
+                .read_to_end(&mut read)
+                .unwrap();
+            assert_eq!(read, data);
+
+            // Different level (set_compression_level after spooling): re-encode path.
+            let mut zip2 = ZipWriter::new(Cursor::new(Vec::new()));
+            let opts2 = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(6));
+            if let Some(mem) = memory.as_deref() {
+                DeflateSpool::copy_memory_into_zip(
+                    mem,
+                    level,
+                    6,
+                    &mut zip2,
+                    "xl/worksheets/sheet1.xml",
+                    opts2,
+                )
+                .unwrap();
+            } else {
+                DeflateSpool::copy_into_zip(
+                    &mut finished,
+                    level,
+                    6,
+                    &mut zip2,
+                    "xl/worksheets/sheet1.xml",
+                    opts2,
+                    64 * 1024,
+                )
+                .unwrap();
+            }
+            let bytes2 = zip2.finish().unwrap().into_inner();
+            let mut archive2 = ZipArchive::new(Cursor::new(bytes2)).unwrap();
+            let mut read2 = Vec::new();
+            archive2
+                .by_name("xl/worksheets/sheet1.xml")
+                .unwrap()
+                .read_to_end(&mut read2)
+                .unwrap();
+            assert_eq!(read2, data);
         }
-        let (mut finished, level) = spool.finish().unwrap();
-        assert_eq!(level, 1);
-
-        // Same level: raw_copy_file_rename path.
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .compression_level(Some(1));
-        DeflateSpool::copy_into_zip(
-            &mut finished,
-            level,
-            1,
-            &mut zip,
-            "xl/worksheets/sheet1.xml",
-            opts,
-            64 * 1024,
-        )
-        .unwrap();
-        let bytes = zip.finish().unwrap().into_inner();
-        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
-        let mut read = Vec::new();
-        archive
-            .by_name("xl/worksheets/sheet1.xml")
-            .unwrap()
-            .read_to_end(&mut read)
-            .unwrap();
-        assert_eq!(read, data);
-
-        // Different level (set_compression_level after spooling): re-encode path.
-        let mut zip2 = ZipWriter::new(Cursor::new(Vec::new()));
-        let opts2 = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .compression_level(Some(6));
-        DeflateSpool::copy_into_zip(
-            &mut finished,
-            level,
-            6,
-            &mut zip2,
-            "xl/worksheets/sheet1.xml",
-            opts2,
-            64 * 1024,
-        )
-        .unwrap();
-        let bytes2 = zip2.finish().unwrap().into_inner();
-        let mut archive2 = ZipArchive::new(Cursor::new(bytes2)).unwrap();
-        let mut read2 = Vec::new();
-        archive2
-            .by_name("xl/worksheets/sheet1.xml")
-            .unwrap()
-            .read_to_end(&mut read2)
-            .unwrap();
-        assert_eq!(read2, data);
     }
 }

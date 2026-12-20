@@ -216,7 +216,7 @@ impl WorkbookWriter {
                 "Workbook metadata changed after annotated cells were written",
             ));
         }
-        let mut zip = ZipWriter::new(output);
+        let mut zip = ZipWriter::new(BufWriter::with_capacity(self.options.buffer_bytes, output));
         let options = compression_options(self.options.compression_level);
         let live_maximum = self
             .options
@@ -288,16 +288,27 @@ impl WorkbookWriter {
                         .options
                         .compression_level
                         .unwrap_or(DEFAULT_COMPRESSION_LEVEL);
-                    crate::parallel_deflate::DeflateSpool::copy_into_zip(
-                        &mut sheet.file,
-                        compressed_level,
-                        target_level,
-                        &mut zip,
-                        &part,
-                        options,
-                        self.options.buffer_bytes,
-                    )
-                    .map_err(|error| {
+                    let copy_result = if let Some(bytes) = sheet.compressed_memory.as_deref() {
+                        crate::parallel_deflate::DeflateSpool::copy_memory_into_zip(
+                            bytes,
+                            compressed_level,
+                            target_level,
+                            &mut zip,
+                            &part,
+                            options,
+                        )
+                    } else {
+                        crate::parallel_deflate::DeflateSpool::copy_into_zip(
+                            &mut sheet.file,
+                            compressed_level,
+                            target_level,
+                            &mut zip,
+                            &part,
+                            options,
+                            self.options.buffer_bytes,
+                        )
+                    };
+                    copy_result.map_err(|error| {
                         io_error("Cannot package worksheet temporary file", error).with_part(&part)
                     })?;
                 }
@@ -421,9 +432,12 @@ impl WorkbookWriter {
             active_view,
             workbook_features.as_deref(),
         )?;
-        let mut output = zip
+        let output = zip
             .finish()
             .map_err(|error| zip_error("Cannot finalize XLSX ZIP", error))?;
+        let mut output = output
+            .into_inner()
+            .map_err(|error| io_error("Cannot flush XLSX output", error.into_error()))?;
         output
             .flush()
             .map_err(|error| io_error("Cannot flush XLSX output", error))?;

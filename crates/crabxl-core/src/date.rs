@@ -213,6 +213,9 @@ impl ExcelDateTime {
     /// Convert the calendar serial to a destination workbook epoch. Times and
     /// durations are epoch-independent. Conversion preserves fractional days.
     pub fn serial_in(self, epoch: DateEpoch) -> Result<f64> {
+        if self.epoch == epoch || !matches!(self.kind, DateKind::Date | DateKind::DateTime) {
+            return Ok(self.serial);
+        }
         if let DateSource::Calendar(date) = self.source {
             return calendar_serial(date, epoch);
         }
@@ -221,9 +224,6 @@ impl ExcelDateTime {
                 .and_hms_opt(0, 0, 0)
                 .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid midnight"))?;
             return calendar_serial(midnight, epoch);
-        }
-        if self.epoch == epoch || !matches!(self.kind, DateKind::Date | DateKind::DateTime) {
-            return Ok(self.serial);
         }
         if self.epoch == DateEpoch::Windows1900 && self.serial.floor() == 60.0 {
             return Err(Error::new(
