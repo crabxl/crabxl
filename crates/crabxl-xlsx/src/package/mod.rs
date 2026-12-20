@@ -102,13 +102,23 @@ impl WorkbookReader<File> {
         Self::with_limits(file, limits)
     }
 }
+pub(crate) type ContentTypeVisitor<'a> = dyn FnMut(&[u8], &str, &str, &str) -> Result<()> + 'a;
+
 impl<R: Read + Seek> WorkbookReader<R> {
     /// Read package metadata from a seekable owned source with default limits.
     pub fn new(source: R) -> Result<Self> {
         Self::with_limits(source, ResourceLimits::default())
     }
     /// Read package metadata without loading cells, strings, or styles.
-    pub fn with_limits(mut source: R, limits: ResourceLimits) -> Result<Self> {
+    pub fn with_limits(source: R, limits: ResourceLimits) -> Result<Self> {
+        Self::with_content_types(source, limits, None)
+    }
+
+    pub(crate) fn with_content_types(
+        mut source: R,
+        limits: ResourceLimits,
+        visit: Option<&mut ContentTypeVisitor<'_>>,
+    ) -> Result<Self> {
         validate_limits(limits)?;
         let size = source
             .seek(SeekFrom::End(0))
@@ -170,7 +180,8 @@ impl<R: Read + Seek> WorkbookReader<R> {
             return Err(invalid("Invalid officeDocument relationship"));
         }
         let workbook_part = resolve_part("", &office.target)?;
-        let content_types = read_content_types(&mut archive, limits, &mut metadata_remaining)?;
+        let content_types =
+            read_content_types(&mut archive, limits, &mut metadata_remaining, visit)?;
         let workbook_type = content_types
             .get(&workbook_part)
             .ok_or_else(|| invalid("Workbook content type is missing"))?;
@@ -493,6 +504,7 @@ fn read_content_types<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     limits: ResourceLimits,
     remaining: &mut u64,
+    mut visit: Option<&mut ContentTypeVisitor<'_>>,
 ) -> Result<ContentTypes> {
     let part = "[Content_Types].xml";
     let mut xml = metadata_xml(archive, part, limits, remaining)?;
@@ -508,23 +520,41 @@ fn read_content_types<R: Read + Seek>(
                 return Err(invalid("Invalid content types root").with_part(part));
             }
             Event::Start(e) if frame.scope == Scope::ContentTypes && frame.depth == 2 => {
-                let (entries, key, duplicate) = match e.local_name().as_ref().as_bytes() {
-                    b"Override" => (
-                        &mut types.overrides,
-                        resolve_part("", &required_attribute(&e, b"PartName")?)?,
-                        "Duplicate content type override",
-                    ),
+                let local = e.local_name();
+                let tag = local.as_ref().as_bytes();
+                let (entries, name, key, duplicate) = match tag {
+                    b"Override" => {
+                        let name = required_attribute(&e, b"PartName")?;
+                        let key = resolve_part("", &name)?;
+                        (
+                            &mut types.overrides,
+                            name,
+                            key,
+                            "Duplicate content type override",
+                        )
+                    }
                     b"Default" => (
                         &mut types.defaults,
+                        String::new(),
                         required_attribute(&e, b"Extension")?,
                         "Duplicate content type default",
                     ),
-                    _ => continue,
+                    _ => {
+                        if let Some(visit) = &mut visit
+                            && let Some(kind) = attribute(&e, b"ContentType")?
+                        {
+                            visit(tag, "", "", &kind)?;
+                        }
+                        continue;
+                    }
                 };
                 if entries.len() >= limits.max_archive_entries {
                     return Err(limit("Content type count limit exceeded").with_part(part));
                 }
                 let content_type = required_attribute(&e, b"ContentType")?;
+                if let Some(visit) = &mut visit {
+                    visit(tag, &name, &key, &content_type)?;
+                }
                 if entries
                     .insert(key.to_ascii_lowercase(), content_type)
                     .is_some()

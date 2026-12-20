@@ -275,7 +275,33 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         let allowance =
             crate::adaptive::memory_allowance(options.memory_policy, options.resources)?;
         options.max_patch_bytes = options.max_patch_bytes.min(allowance.retained_data_bytes);
-        let mut book = WorkbookReader::with_limits(source, options.resources)?;
+        let mut signed = false;
+        let mut calc_chain_parts = HashSet::new();
+        let mut shared_string_parts = HashSet::new();
+        let mut catalog_bytes = 0usize;
+        let mut book = WorkbookReader::with_content_types(
+            source,
+            options.resources,
+            Some(&mut |tag, name, path, kind| {
+                signed |= kind.contains("digital-signature");
+                if tag == b"Override"
+                    && (kind.ends_with("sharedStrings+xml") || kind.ends_with("calcChain+xml"))
+                {
+                    catalog_bytes = catalog_bytes.saturating_add(name.len()).saturating_add(128);
+                    if catalog_bytes as u128 > u128::from(options.resources.max_metadata_bytes) {
+                        return Err(limit(
+                            "Original string/calculation part catalog budget exceeded",
+                        ));
+                    }
+                    if kind.ends_with("calcChain+xml") {
+                        calc_chain_parts.insert(path.to_owned());
+                    } else {
+                        shared_string_parts.insert(path.to_owned());
+                    }
+                }
+                Ok(())
+            }),
+        )?;
         let mut parts = Vec::new();
         let entries = book.archive.len();
         let base = entries.saturating_mul(size_of::<PartInfo>());
@@ -292,7 +318,6 @@ impl<R: Read + Seek> WorkbookEditor<R> {
         // Also charge duplicate-name detection conservatively, including names.
         let mut bytes = parts.capacity() * size_of::<PartInfo>();
         let mut names = HashSet::new();
-        let mut signed = false;
         for index in 0..entries {
             let file = book
                 .archive
@@ -324,52 +349,12 @@ impl<R: Read + Seek> WorkbookEditor<R> {
                 crc32: file.crc32(),
             });
         }
-        let part = "[Content_Types].xml";
-        let file = book
-            .archive
-            .by_name(part)
-            .map_err(|error| zip_error("Cannot inspect signature/calculation part types", error))?;
-        let mut xml = XmlStream::new(
-            BufReader::with_capacity(options.resources.input_buffer_bytes, file),
-            part.into(),
-            options.resources.max_metadata_bytes,
-            options.resources,
-        );
-        let mut calc_chain_parts = HashSet::new();
-        let mut shared_string_parts = HashSet::new();
-        loop {
-            let frame = xml.next()?;
-            match frame.event {
-                Event::Start(e) if frame.scope == Scope::ContentTypes && frame.depth == 2 => {
-                    if let Some(kind) = attribute(&e, b"ContentType")? {
-                        signed |= kind.contains("digital-signature");
-                        if e.local_name().as_ref().as_bytes() == b"Override"
-                            && (kind.ends_with("sharedStrings+xml")
-                                || kind.ends_with("calcChain+xml"))
-                        {
-                            let name = attribute(&e, b"PartName")?.ok_or_else(|| {
-                                invalid("Cataloged content type override has no part name")
-                            })?;
-                            bytes = bytes.saturating_add(name.len()).saturating_add(128);
-                            if bytes as u128 > u128::from(options.resources.max_metadata_bytes) {
-                                return Err(limit(
-                                    "Original string/calculation part catalog budget exceeded",
-                                ));
-                            }
-                            let name = crate::package::resolve_part("", &name)?;
-                            if kind.ends_with("calcChain+xml") {
-                                calc_chain_parts.insert(name);
-                            } else {
-                                shared_string_parts.insert(name);
-                            }
-                        }
-                    }
-                }
-                Event::Eof => break,
-                _ => {}
-            }
+        bytes = bytes.saturating_add(catalog_bytes);
+        if bytes as u128 > u128::from(options.resources.max_metadata_bytes) {
+            return Err(limit(
+                "Original string/calculation part catalog budget exceeded",
+            ));
         }
-        drop(xml);
         let workbook_relationships = crate::package::relationship_part(&book.workbook_part);
         let (chain_removals, _) = catalog_part_removal(
             &mut book,

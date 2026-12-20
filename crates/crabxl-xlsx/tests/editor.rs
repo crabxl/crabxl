@@ -461,6 +461,29 @@ fn patch_budgets_signed_sources_and_calculation_chain_edits_are_guarded() {
     }
 }
 #[test]
+fn signature_declared_as_a_default_content_type_requires_save_consent() {
+    let mut data = parts(&source());
+    let types = data.get_mut("[Content_Types].xml").unwrap();
+    *types = String::from_utf8(std::mem::take(types))
+        .unwrap()
+        .replace(
+            "</Types>",
+            "<Default Extension=\"sig\" ContentType=\"application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml\"/></Types>",
+        )
+        .into_bytes();
+    data.insert("custom/guard.sig".into(), b"<opaque/>".to_vec());
+    let mut editor = WorkbookEditor::new(Cursor::new(packed(&data))).unwrap();
+    editor
+        .set_value("Sheet", Address::new(0, 0).unwrap(), Value::Integer(9))
+        .unwrap();
+    let error = editor
+        .save(Cursor::new(Vec::new()), SaveOptions::default())
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.message().contains("digital signature"));
+}
+
+#[test]
 fn source_inventory_and_rewritten_part_limits_are_enforced() {
     let options = EditorOptions {
         resources: ResourceLimits {
