@@ -282,7 +282,10 @@ impl WorkbookWriter {
                         self.options.temp_directory.as_deref(),
                     )?;
                     io::copy(
-                        &mut BufReader::with_capacity(self.options.buffer_bytes, &mut sheet.file),
+                        &mut BufReader::with_capacity(
+                            self.options.buffer_bytes.max(256 * 1024),
+                            &mut sheet.file,
+                        ),
                         &mut packed,
                     )?;
                     packed.finish_into(&mut zip, &part)
@@ -293,7 +296,10 @@ impl WorkbookWriter {
                 false
             } else {
                 io::copy(
-                    &mut BufReader::with_capacity(self.options.buffer_bytes, &mut sheet.file),
+                    &mut BufReader::with_capacity(
+                        self.options.buffer_bytes.max(256 * 1024),
+                        &mut sheet.file,
+                    ),
                     &mut zip,
                 )
                 .map_err(|error| {

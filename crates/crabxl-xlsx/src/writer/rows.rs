@@ -224,7 +224,7 @@ impl WorkbookWriter {
                 maximum: style_allowance,
             }
         };
-        crate::encode::encode_cell_views_with_dimension(
+        let cell_count = crate::encode::encode_cell_views_with_dimension(
             &mut self.row_buffer,
             (index, dimension),
             cells.clone(),
@@ -290,25 +290,27 @@ impl WorkbookWriter {
         self.temporary_bytes += length;
         self.stats.peak_temp_bytes = self.stats.peak_temp_bytes.max(self.temporary_bytes);
         self.stats.rows += 1;
-        for cell in cells.clone() {
-            if let Some(annotations) = cell.value.annotations() {
-                self.annotation_maxima.0 = self.annotation_maxima.0.max(
-                    annotations
-                        .cell_metadata
-                        .as_deref()
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or(0),
-                );
-                self.annotation_maxima.1 = self.annotation_maxima.1.max(
-                    annotations
-                        .value_metadata
-                        .as_deref()
-                        .and_then(|value| value.parse().ok())
-                        .unwrap_or(0),
-                );
+        if self.metadata_counts.is_some() {
+            for cell in cells {
+                if let Some(annotations) = cell.value.annotations() {
+                    self.annotation_maxima.0 = self.annotation_maxima.0.max(
+                        annotations
+                            .cell_metadata
+                            .as_deref()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0),
+                    );
+                    self.annotation_maxima.1 = self.annotation_maxima.1.max(
+                        annotations
+                            .value_metadata
+                            .as_deref()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0),
+                    );
+                }
             }
         }
-        self.stats.cells += cells.count() as u64;
+        self.stats.cells += cell_count as u64;
         Ok(())
     }
     /// Finish the active sheet and flush its temporary XML; does not publish ZIP.

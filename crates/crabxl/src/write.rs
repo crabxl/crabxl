@@ -98,6 +98,7 @@ impl Writer {
         let inner = WorkbookWriter::new(crabxl_xlsx::WriteOptions {
             compression_level: options.compression,
             temp_directory: options.temp_directory.clone(),
+            buffer_bytes: 256 * 1024,
             ..Default::default()
         })?;
         Ok(Self {

@@ -620,7 +620,8 @@ fn encode_model_row<'a>(
             },
             invalidate_caches: !encoding.keep_caches,
         },
-    )
+    )?;
+    Ok(())
 }
 
 pub(crate) fn write_merges<W: Write>(

@@ -214,8 +214,18 @@ pub(crate) fn validate_text(value: &str, maximum: usize) -> Result<()> {
 }
 
 pub(crate) fn validate_xml_text(value: &str) -> Result<()> {
-    // Byte scan: controls are single ASCII bytes; U+FFFE/U+FFFF encode as EF BF BE/BF.
+    // Fast path: printable ASCII and valid non-EF UTF-8 cannot contain controls or U+FFFE/U+FFFF.
     let bytes = value.as_bytes();
+    let mut needs_check = false;
+    for &byte in bytes {
+        if byte < b' ' || byte == 0xEF {
+            needs_check = true;
+            break;
+        }
+    }
+    if !needs_check {
+        return Ok(());
+    }
     if bytes.iter().enumerate().any(|(offset, &byte)| {
         (byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r'))
             || byte == 0xEF
@@ -228,6 +238,19 @@ pub(crate) fn validate_xml_text(value: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[inline]
+fn needs_xml_space_preserve(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some((&first, &last)) = bytes.first().zip(bytes.last()) else {
+        return false;
+    };
+    if matches!(first, b' ' | b'\t' | b'\n' | b'\r') || matches!(last, b' ' | b'\t' | b'\n' | b'\r')
+    {
+        return true;
+    }
+    bytes.iter().any(|&b| matches!(b, b'\t' | b'\n' | b'\r'))
 }
 
 pub(crate) fn validate_annotations(
@@ -312,8 +335,8 @@ impl<'a> From<&'a crabxl_core::Cell> for CellView<'a> {
         }
     }
 }
-/// A value with no metadata, storage type, formula or date: the general
-/// path's checks reduce to `validate` and its bytes to `write`.
+/// A value with no metadata, storage type, formula or styled/ISO date: the
+/// general path's checks reduce to `validate` and its bytes to `write`.
 #[derive(Clone, Copy)]
 enum Plain<'a> {
     Empty,
@@ -321,22 +344,41 @@ enum Plain<'a> {
     Integer(i64),
     Boolean(bool),
     Text(&'a str),
+    Date(&'a crabxl_core::ExcelDateTime),
 }
 impl<'a> Plain<'a> {
     #[inline]
-    fn of(value: &'a CellValue) -> Option<Self> {
+    fn of(
+        value: &'a CellValue,
+        style: u32,
+        iso_dates: bool,
+        registry_styles: bool,
+    ) -> Option<Self> {
         Some(match value {
             CellValue::Empty => Self::Empty,
             CellValue::Number(value) => Self::Number(*value),
             CellValue::Integer(value) => Self::Integer(*value),
             CellValue::Boolean(value) => Self::Boolean(*value),
             CellValue::Text(value) => Self::Text(value.as_str()),
+            CellValue::DateTime(date)
+                if registry_styles
+                    && style == 0
+                    && !iso_dates
+                    && !date.requires_serial_encoding() =>
+            {
+                Self::Date(date)
+            }
             _ => return None,
         })
     }
     /// The checks `validate_non_finite` and `validate_value` make for this value.
     #[inline]
-    fn validate(self, policy: crate::NonFiniteWritePolicy, maximum: usize) -> Result<()> {
+    fn validate(
+        self,
+        policy: crate::NonFiniteWritePolicy,
+        maximum: usize,
+        epoch: crabxl_core::DateEpoch,
+    ) -> Result<()> {
         match self {
             Self::Number(number)
                 if !number.is_finite() && policy == crate::NonFiniteWritePolicy::Reject =>
@@ -347,6 +389,10 @@ impl<'a> Plain<'a> {
                 ))
             }
             Self::Text(text) => validate_text(text, maximum),
+            Self::Date(date) => {
+                date.serial_in(epoch)?;
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -359,6 +405,8 @@ impl<'a> Plain<'a> {
         address: crabxl_core::CellAddress,
         row: &[u8],
         style: u32,
+        epoch: crabxl_core::DateEpoch,
+        date_styles: DateStyleIds,
     ) -> io::Result<()> {
         let room = match self {
             // Escaping grows a byte to at most 7 (`_` becomes `_x005F_`).
@@ -373,7 +421,7 @@ impl<'a> Plain<'a> {
                 data: std::mem::take(data),
                 maximum: buffer.maximum,
             };
-            let result = self.write_unbounded(&mut exact, address, row, style);
+            let result = self.write_unbounded(&mut exact, address, row, style, epoch, date_styles);
             buffer.data = exact.data;
             return result;
         }
@@ -386,7 +434,99 @@ impl<'a> Plain<'a> {
             data.try_reserve_exact(wanted - data.len())
                 .map_err(io::Error::other)?;
         }
-        self.write_unbounded(data, address, row, style)
+        self.write_vec(data, address, row, style, epoch, date_styles)
+    }
+    #[inline]
+    fn write_vec(
+        self,
+        data: &mut Vec<u8>,
+        address: crabxl_core::CellAddress,
+        row: &[u8],
+        style: u32,
+        epoch: crabxl_core::DateEpoch,
+        date_styles: DateStyleIds,
+    ) -> io::Result<()> {
+        let (letters, start) = column_letters(address.column.get());
+        data.extend_from_slice(b"<c r=\"");
+        data.extend_from_slice(&letters[start..]);
+        data.extend_from_slice(row);
+        data.push(b'"');
+        let effective_style = match self {
+            Self::Date(date) => date_styles.for_kind(date.kind()).get(),
+            _ => style,
+        };
+        if effective_style != 0 {
+            data.extend_from_slice(b" s=\"");
+            let mut buf = itoa::Buffer::new();
+            data.extend_from_slice(buf.format(effective_style).as_bytes());
+            data.push(b'"');
+        }
+        match self {
+            Self::Empty => data.extend_from_slice(b"></c>"),
+            Self::Text(text) => {
+                let bytes = text.as_bytes();
+                let mut preserve = bytes
+                    .first()
+                    .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                    || bytes
+                        .last()
+                        .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+                let mut needs_escape = false;
+                for &byte in bytes {
+                    if matches!(byte, b'&' | b'<' | b'>' | b'\r' | b'_') {
+                        needs_escape = true;
+                        if byte == b'\r' {
+                            preserve = true;
+                        }
+                    } else if matches!(byte, b'\t' | b'\n') {
+                        preserve = true;
+                    }
+                }
+                if preserve {
+                    data.extend_from_slice(b" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                } else {
+                    data.extend_from_slice(b" t=\"inlineStr\"><is><t>");
+                }
+                if !needs_escape {
+                    data.extend_from_slice(bytes);
+                } else {
+                    write_xstring_vec_escaped(data, bytes);
+                }
+                data.extend_from_slice(b"</t></is></c>");
+            }
+            Self::Boolean(value) => data.extend_from_slice(if value {
+                b" t=\"b\"><v>1</v></c>"
+            } else {
+                b" t=\"b\"><v>0</v></c>"
+            }),
+            Self::Integer(value) => {
+                data.extend_from_slice(b"><v>");
+                let mut buf = itoa::Buffer::new();
+                data.extend_from_slice(buf.format(value).as_bytes());
+                data.extend_from_slice(b"</v></c>");
+            }
+            Self::Number(value) => {
+                data.extend_from_slice(b"><v>");
+                if value.is_finite() {
+                    write_float(data, value)?;
+                }
+                data.extend_from_slice(b"</v></c>");
+            }
+            Self::Date(date) => {
+                let serial = date.serial_in(epoch).map_err(io::Error::other)?;
+                data.extend_from_slice(b"><v>");
+                if serial.fract() == 0.0 && serial.abs() < 9_007_199_254_740_992.0 {
+                    let mut buf = itoa::Buffer::new();
+                    data.extend_from_slice(buf.format(serial as i64).as_bytes());
+                } else if serial.fract() == 0.0 {
+                    write!(data, "{serial:.0}")?;
+                } else {
+                    write_float(data, serial)?;
+                }
+                data.extend_from_slice(b"</v></c>");
+            }
+        }
+        Ok(())
     }
     #[inline]
     fn write_unbounded(
@@ -395,6 +535,8 @@ impl<'a> Plain<'a> {
         address: crabxl_core::CellAddress,
         row: &[u8],
         style: u32,
+        epoch: crabxl_core::DateEpoch,
+        date_styles: DateStyleIds,
     ) -> io::Result<()> {
         // `row` is this row's number, formatted once per row by the caller.
         let (letters, start) = column_letters(address.column.get());
@@ -402,15 +544,23 @@ impl<'a> Plain<'a> {
         output.write_all(&letters[start..])?;
         output.write_all(row)?;
         output.write_all(b"\"")?;
-        if style != 0 {
+        let effective_style = match self {
+            Self::Date(date) => date_styles.for_kind(date.kind()).get(),
+            _ => style,
+        };
+        if effective_style != 0 {
             output.write_all(b" s=\"")?;
-            write_integer(output, i64::from(style))?;
+            write_integer(output, i64::from(effective_style))?;
             output.write_all(b"\"")?;
         }
         match self {
             Self::Empty => output.write_all(b"></c>"),
             Self::Text(text) => {
-                output.write_all(b" t=\"inlineStr\"><is><t xml:space=\"preserve\">")?;
+                if needs_xml_space_preserve(text) {
+                    output.write_all(b" t=\"inlineStr\"><is><t xml:space=\"preserve\">")?;
+                } else {
+                    output.write_all(b" t=\"inlineStr\"><is><t>")?;
+                }
                 write_xstring(output, text)?;
                 output.write_all(b"</t></is></c>")
             }
@@ -428,6 +578,18 @@ impl<'a> Plain<'a> {
                 output.write_all(b"><v>")?;
                 if value.is_finite() {
                     write_float(output, value)?;
+                }
+                output.write_all(b"</v></c>")
+            }
+            Self::Date(date) => {
+                let serial = date.serial_in(epoch).map_err(io::Error::other)?;
+                output.write_all(b"><v>")?;
+                if serial.fract() == 0.0 && serial.abs() < 9_007_199_254_740_992.0 {
+                    write_integer(output, serial as i64)?;
+                } else if serial.fract() == 0.0 {
+                    write!(output, "{serial:.0}")?;
+                } else {
+                    write_float(output, serial)?;
                 }
                 output.write_all(b"</v></c>")
             }
@@ -452,7 +614,8 @@ pub(crate) fn encode_cells_with_dimension<'a>(
         maximum_cells,
         styles,
         date_encoding,
-    )
+    )?;
+    Ok(())
 }
 pub(crate) fn encode_cell_views_with_dimension<'a>(
     buffer: &mut RowBuffer,
@@ -462,7 +625,7 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
     maximum_cells: usize,
     mut styles: StyleContext<'_>,
     date_encoding: ValueEncoding,
-) -> Result<()> {
+) -> Result<usize> {
     let (index, dimension) = row;
     if let Some(dimension) = dimension {
         dimension.validate()?;
@@ -486,9 +649,16 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
         invalidate_caches,
         metadata_counts,
     } = date_encoding;
+    let registry_styles = matches!(styles, StyleContext::Registry { .. })
+        && styles
+            .number_format(0)
+            .and_then(crabxl_core::classify_number_format)
+            .is_none();
+    let style_count = styles.len();
     buffer.data.clear();
     let mut next_column = 0;
     let mut count = 0;
+    let mut has_styled_dates = false;
     for cell in cells.clone() {
         count += 1;
         if count > maximum_cells {
@@ -505,18 +675,22 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             .with_cell(cell.address));
         }
         next_column = cell.address.column.get() + 1;
-        if cell.style.get() as usize >= styles.len() {
+        let style_id = cell.style.get();
+        if style_id as usize >= style_count {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "Cell references an unregistered style",
             )
             .with_cell(cell.address));
         }
-        if let Some(plain) = Plain::of(cell.value) {
+        if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles) {
             plain
-                .validate(non_finite, maximum_cell)
+                .validate(non_finite, maximum_cell, epoch)
                 .map_err(|error| error.with_cell(cell.address))?;
             continue;
+        }
+        if date_value(cell.value).is_some() {
+            has_styled_dates = true;
         }
         let iso_date = styles.iso_dates_for(cell, iso_dates)
             && date_value(cell.value)
@@ -562,26 +736,36 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
     }
     // Validate every input before interning any derived style. A later encoded
     // byte-limit failure may retain a reusable variant, but commits no row bytes.
-    for cell in cells.clone() {
-        if let Some(date) = date_value(cell.value) {
-            styles
-                .prepare_date_format(cell.style.get(), date)
-                .map_err(|error| error.with_cell(cell.address))?;
+    if has_styled_dates {
+        for cell in cells.clone() {
+            if let Some(date) = date_value(cell.value) {
+                styles
+                    .prepare_date_format(cell.style.get(), date)
+                    .map_err(|error| error.with_cell(cell.address))?;
+            }
         }
     }
     let result = (|| -> io::Result<()> {
+        let mut row_number = itoa::Buffer::new();
+        let row_digits = row_number.format(index.get() + 1).as_bytes();
         buffer.write_all(b"<row r=\"")?;
-        write_integer(buffer, i64::from(index.get()) + 1)?;
+        buffer.write_all(row_digits)?;
         buffer.write_all(b"\"")?;
         if let Some(dimension) = dimension {
             crate::dimension_codec::write_row_attributes(buffer, dimension)?;
         }
         buffer.write_all(b">")?;
-        let mut row_number = itoa::Buffer::new();
-        let row_digits = row_number.format(index.get() + 1).as_bytes();
         for cell in cells {
-            if let Some(plain) = Plain::of(cell.value) {
-                plain.write(buffer, cell.address, row_digits, cell.style.get())?;
+            let style_id = cell.style.get();
+            if let Some(plain) = Plain::of(cell.value, style_id, iso_dates, registry_styles) {
+                plain.write(
+                    buffer,
+                    cell.address,
+                    row_digits,
+                    style_id,
+                    epoch,
+                    date_styles,
+                )?;
                 continue;
             }
             let iso_dates = styles.iso_dates_for(cell, iso_dates);
@@ -640,7 +824,11 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
             match literal {
                 None | Some(CellValue::Empty) => {}
                 Some(CellValue::Text(value)) if formula.is_none() && !formula_string => {
-                    buffer.write_all(b"<is><t xml:space=\"preserve\">")?;
+                    if needs_xml_space_preserve(value.as_str()) {
+                        buffer.write_all(b"<is><t xml:space=\"preserve\">")?;
+                    } else {
+                        buffer.write_all(b"<is><t>")?;
+                    }
                     crate::encode::write_xstring(buffer, value.as_str())?;
                     buffer.write_all(b"</t></is>")?;
                 }
@@ -693,7 +881,7 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
         }
         buffer.write_all(b"</row>")
     })();
-    result.map_err(|error| {
+    result.map(|()| count).map_err(|error| {
         Error::caused_by(
             ErrorKind::LimitExceeded,
             "Cannot encode worksheet row",
@@ -861,6 +1049,25 @@ fn xstring_unit(bytes: &[u8]) -> Option<u16> {
         return None;
     }
     u16::from_str_radix(std::str::from_utf8(&escape[2..6]).ok()?, 16).ok()
+}
+
+#[inline]
+fn write_xstring_vec_escaped(output: &mut Vec<u8>, bytes: &[u8]) {
+    let mut start = 0;
+    for (offset, &byte) in bytes.iter().enumerate() {
+        let replacement = match byte {
+            b'&' => b"&amp;".as_slice(),
+            b'<' => b"&lt;".as_slice(),
+            b'>' => b"&gt;".as_slice(),
+            b'\r' => b"&#13;".as_slice(),
+            b'_' if xstring_unit(&bytes[offset..]).is_some() => b"_x005F_".as_slice(),
+            _ => continue,
+        };
+        output.extend_from_slice(&bytes[start..offset]);
+        output.extend_from_slice(replacement);
+        start = offset + 1;
+    }
+    output.extend_from_slice(&bytes[start..]);
 }
 
 /// Write cell text (ST_Xstring). Excel decodes `_xHHHH_`, so a literal one is
