@@ -1,8 +1,9 @@
 //! Worksheets large enough to be parsed on worker threads read exactly like
 //! small ones, including when a block falls back to the event reader.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use crabxl_core::CellAddress;
-use crabxl_core::{CellValue, ReadOptions, RowIndex};
+use crabxl_core::{
+    Cell, CellAddress, CellValue, ReadOptions, ResourceLimits, Row, RowBatch, RowIndex,
+};
 use crabxl_xlsx::{LoadedWorkbook, WorkbookEditor, WorkbookReader};
 use std::io::{Cursor, Write};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -166,6 +167,31 @@ fn materialization_does_not_charge_old_worker_slots_to_the_next_row() {
     let sheet = book.sheet(id).unwrap();
     assert_eq!(sheet.len(), ROWS as usize);
     assert_eq!(sheet.get("A2".parse().unwrap()).unwrap().value, expected);
+}
+
+#[test]
+fn tight_batch_accepts_parallel_rows_with_spare_worker_slots() {
+    if crabxl_xlsx::max_threads() <= 1 {
+        return;
+    }
+    let row = |n| format!("<row r=\"{n}\">{}</row>", "<c><v>1</v></c>".repeat(5));
+    let batch_limit = size_of::<RowBatch>() + size_of::<Row>() + 5 * size_of::<Cell>();
+    let limits = ResourceLimits {
+        max_row_cells: 5,
+        max_row_bytes: size_of::<Row>() + 8 * size_of::<Cell>(),
+        max_batch_rows: 1,
+        max_batch_bytes: batch_limit,
+        ..Default::default()
+    };
+    for data in [row(1), sheet(|n| Some(row(n)))] {
+        let bytes = package(&data, &[], "");
+        let mut book = WorkbookReader::with_limits(Cursor::new(bytes), limits).unwrap();
+        let mut rows = book.rows("S").unwrap();
+        let batch = rows.read_batch().unwrap().unwrap();
+        assert_eq!(batch.rows.len(), 1);
+        assert_eq!(batch.rows[0].cells.len(), 5);
+        assert!(batch.memory_bytes() <= batch_limit);
+    }
 }
 
 #[test]

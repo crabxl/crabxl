@@ -233,11 +233,22 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         let mut bytes = batch.memory_bytes();
         self.set_aggregate_retained(bytes)?;
         while batch.rows.len() < capacity {
-            let Some(row) = self.next_row()? else {
+            let Some(mut row) = self.next_row()? else {
                 break;
             };
-            let cell_bytes = row.memory_bytes() - size_of::<Row>();
-            if bytes.saturating_add(cell_bytes) > maximum.min(self.available_retained_bytes()?) {
+            let limit = maximum.min(self.available_retained_bytes()?);
+            let mut cell_bytes = row.memory_bytes() - size_of::<Row>();
+            let capacity = row.cells.capacity();
+            if bytes.saturating_add(cell_bytes) > limit
+                && capacity > row.cells.len()
+                && bytes
+                    .saturating_add(cell_bytes - (capacity - row.cells.len()) * size_of::<Cell>())
+                    <= limit
+            {
+                row.cells.shrink_to_fit();
+                cell_bytes -= (capacity - row.cells.capacity()) * size_of::<Cell>();
+            }
+            if bytes.saturating_add(cell_bytes) > limit {
                 if batch.rows.is_empty() {
                     self.exhausted = true;
                     return Err(self.limit("A row exceeds the batch byte limit"));
