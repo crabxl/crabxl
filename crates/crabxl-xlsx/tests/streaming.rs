@@ -1,8 +1,8 @@
 //! Small OOXML fixtures generated in memory; no copied upstream binary fixtures.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use crabxl_core::{
-    AccessPattern, AutoMemory, CellAddress, CellValue, ColumnIndex, DecisionReason, ErrorKind,
-    MemoryPolicy, MemorySource, ReadMode, ReadOptions, ResourceLimits, Row, RowIndex,
+    AccessPattern, AutoMemory, Cell, CellAddress, CellValue, ColumnIndex, DecisionReason,
+    ErrorKind, MemoryPolicy, MemorySource, ReadMode, ReadOptions, ResourceLimits, Row, RowIndex,
 };
 use crabxl_xlsx::{ReadData, WorkbookReader};
 use std::io::{Cursor, Write};
@@ -1448,6 +1448,69 @@ fn shared_text_modes_preserve_ids_entities_whitespace_and_owned_lifetimes() {
         assert_eq!(batch.rows[0].cells[3].value, CellValue::text("_x0041_"));
         assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     }
+}
+
+#[test]
+fn reusable_text_boxes_replace_the_payload_without_copying_other_rows() {
+    use crabxl_xlsx::{SharedStringOptions, SharedStringStorage};
+    let bytes = with_strings(
+        r#"<row><c t="s"><v>0</v></c></row><row><c t="s"><v>1</v></c></row>"#,
+        "<si><t>first</t></si><si><t>second</t></si>",
+    );
+    let options = SharedStringOptions {
+        storage: SharedStringStorage::Memory,
+        memory_policy: MemoryPolicy::Budget(4 * 1024 * 1024),
+        ..Default::default()
+    };
+    let mut book = WorkbookReader::new(Cursor::new(&bytes)).unwrap();
+    book.set_shared_string_options(options.clone());
+    let owned = book.rows("A & B").unwrap().next_row().unwrap().unwrap();
+    let owned_bytes = book.shared_string_stats().unwrap().managed_bytes;
+    let mut rows = book
+        .rows_with_reusable_text("A & B", ReadOptions::default())
+        .unwrap();
+    assert!(rows.reuses_text_boxes());
+    let mut first = rows.next_row().unwrap().unwrap();
+    let saved = first.cells[0].value.clone();
+    let CellValue::Text(text) = first.cells.pop().unwrap().value else {
+        panic!("expected shared text");
+    };
+    assert_eq!(text.shared_string_index(), Some(0));
+    let address = std::ptr::from_ref(text.as_ref());
+    rows.recycle_text_box(text);
+    let second = rows.next_row().unwrap().unwrap();
+    let CellValue::Text(text) = &second.cells[0].value else {
+        panic!("expected shared text");
+    };
+    assert_eq!(std::ptr::from_ref(text.as_ref()), address);
+    assert_eq!(text.shared_string_index(), Some(1));
+    drop(rows);
+    assert_eq!(
+        book.shared_string_stats().unwrap().managed_bytes,
+        owned_bytes + 2 * 2 * size_of::<usize>(),
+    );
+    drop(book);
+    let CellValue::Text(saved) = saved else {
+        panic!("expected shared text");
+    };
+    assert_eq!(saved.as_str(), "first");
+    assert_eq!(saved.shared_string_index(), Some(0));
+    assert_eq!(text.as_str(), "second");
+
+    let mut limited = WorkbookReader::with_limits(
+        Cursor::new(bytes),
+        ResourceLimits {
+            max_row_bytes: size_of::<Row>() + size_of::<Cell>() + owned.cells[0].value.heap_bytes(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    limited.set_shared_string_options(options);
+    let mut rows = limited
+        .rows_with_reusable_text("A & B", ReadOptions::default())
+        .unwrap();
+    assert!(!rows.reuses_text_boxes());
+    assert_eq!(rows.next_row().unwrap(), Some(owned));
 }
 
 #[test]

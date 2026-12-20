@@ -125,6 +125,22 @@ impl<R: Read + Seek> WorkbookReader<R> {
     pub fn rows_with_options(&mut self, name: &str, options: ReadOptions) -> Result<Rows<'_, R>> {
         self.rows_with_allowance(name, options, None)
     }
+    /// Stream selected rows with shared text payloads and support for recycling text boxes.
+    ///
+    /// A finite row-byte limit retains owned text and its existing byte charge.
+    #[doc(hidden)]
+    pub fn rows_with_reusable_text(
+        &mut self,
+        name: &str,
+        options: ReadOptions,
+    ) -> Result<Rows<'_, R>> {
+        if self.limits.max_row_bytes != usize::MAX {
+            return self.rows_with_options(name, options);
+        }
+        Ok(self
+            .rows_with_catalog_allowance(name, options, None, None, 0, true)?
+            .with_text_box_reuse())
+    }
     pub(crate) fn rows_with_allowance(
         &mut self,
         name: &str,

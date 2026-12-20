@@ -11,7 +11,7 @@ mod values;
 
 use crate::xml::{Scope, XmlStream, append_xml_text};
 use crabxl_core::{
-    Cell, CellAddress, CellValue, Error, ErrorKind, ExactInteger, Formula, ReadOptions,
+    Cell, CellAddress, CellText, CellValue, Error, ErrorKind, ExactInteger, Formula, ReadOptions,
     ResourceLimits, Result, Row, RowBatch, RowIndex,
 };
 use quick_xml::events::{BytesStart, Event};
@@ -47,6 +47,8 @@ pub struct Rows<'a, R: Read + Seek> {
     discard: Vec<Vec<Cell>>,
     row_payload_bytes: usize,
     shared_strings: Option<&'a mut crate::strings::SharedStrings>,
+    #[allow(clippy::vec_box, reason = "Retain each box allocation for reuse")]
+    text_boxes: Option<Vec<Box<CellText>>>,
     styles: Option<crate::style_reader::StyleRead<'a>>,
     epoch: crabxl_core::DateEpoch,
     shared_formulas: crate::formula_codec::SharedFormulas,
@@ -132,6 +134,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             parallel_checked: false,
             row_payload_bytes: 0,
             shared_strings,
+            text_boxes: None,
             styles,
             epoch,
             shared_formulas: crate::formula_codec::SharedFormulas::new(
@@ -139,6 +142,34 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 limits.max_shared_formulas,
             ),
         })
+    }
+
+    pub(crate) fn with_text_box_reuse(mut self) -> Self {
+        if self
+            .shared_strings
+            .as_ref()
+            .is_some_and(|strings| strings.table().is_some())
+        {
+            self.text_boxes = Some(Vec::new());
+        }
+        self
+    }
+
+    /// Whether this reader can reuse text boxes when resolving shared strings.
+    #[doc(hidden)]
+    pub fn reuses_text_boxes(&self) -> bool {
+        self.text_boxes.is_some()
+    }
+
+    /// Return a text box to this reader, discarding the old payload.
+    #[doc(hidden)]
+    pub fn recycle_text_box(&mut self, mut text: Box<CellText>) {
+        if let Some(boxes) = &mut self.text_boxes
+            && boxes.len() < 128
+        {
+            *text = CellText::new("");
+            boxes.push(text);
+        }
     }
 
     /// Count selected cells sent through scalar decoding, useful for projection diagnostics.

@@ -8,7 +8,7 @@ use crate::{
     spool::{self, AnonymousSpool},
     xml::{Scope, XmlStream},
 };
-use crabxl_core::{CellValue, Error, ErrorKind, MemoryPolicy, ResourceLimits, Result};
+use crabxl_core::{CellText, CellValue, Error, ErrorKind, MemoryPolicy, ResourceLimits, Result};
 use quick_xml::events::Event;
 use std::{
     io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write},
@@ -533,23 +533,44 @@ impl SharedStrings {
         self.stats.entries += 1;
         Ok(())
     }
-    pub(crate) fn get(&mut self, id: u64, preserve: bool) -> Result<CellValue> {
-        self.get_value(id, preserve)
+    pub(crate) fn get(
+        &mut self,
+        id: u64,
+        preserve: bool,
+        reusable_text: Option<Box<CellText>>,
+    ) -> Result<CellValue> {
+        self.get_value(id, preserve, reusable_text)
             .map(|value| with_index(value, id))
     }
 
-    fn get_value(&mut self, id: u64, preserve: bool) -> Result<CellValue> {
+    fn get_value(
+        &mut self,
+        id: u64,
+        preserve: bool,
+        reusable_text: Option<Box<CellText>>,
+    ) -> Result<CellValue> {
         if id >= self.stats.entries {
             return Err(invalid("Shared-string ID is outside the actual table"));
         }
         if self.disk.is_none() {
+            let shared = |payload: &Arc<str>| {
+                let payload = Arc::clone(payload);
+                if let Some(mut text) = reusable_text {
+                    *text = CellText::from_shared(payload);
+                    CellValue::Text(text)
+                } else {
+                    CellValue::shared_text(payload)
+                }
+            };
             return if self.stats.rich_text_preserved {
-                self.memory[id as usize].value(preserve)
+                match &self.memory[id as usize] {
+                    Entry::SharedText(payload) => Ok(shared(payload)),
+                    entry => entry.value(preserve),
+                }
             } else if self.share_values {
-                self.shared_memory[id as usize].as_ref().map_or_else(
-                    || Err(unsupported()),
-                    |v| Ok(CellValue::shared_text(Arc::clone(v))),
-                )
+                self.shared_memory[id as usize]
+                    .as_ref()
+                    .map_or_else(|| Err(unsupported()), |v| Ok(shared(v)))
             } else {
                 self.plain_memory[id as usize]
                     .as_ref()

@@ -206,6 +206,10 @@ impl fmt::Debug for Text {
 }
 
 impl Text {
+    pub(crate) fn into_box(self) -> Box<CellText> {
+        self.0
+    }
+
     /// The text.
     pub fn as_str(&self) -> &str {
         self.0.as_str()

@@ -147,10 +147,12 @@ impl Reader {
                 "max_rows must be at least 1",
             ));
         }
-        let rows = self
-            .inner
-            .rows_with_options(&name, engine)
-            .map_err(|error| error.with_sheet(&name))?;
+        let rows = if crabxl_xlsx::max_threads() == 1 {
+            self.inner.rows_with_reusable_text(&name, engine)
+        } else {
+            self.inner.rows_with_options(&name, engine)
+        }
+        .map_err(|error| error.with_sheet(&name))?;
         Ok(Rows {
             rows,
             columns: options.columns,
@@ -185,11 +187,19 @@ impl Rows<'_> {
             return Ok(false);
         }
         row.index = self.buffer.index.get();
-        self.discard.extend(
-            row.values
-                .drain(..)
-                .filter(|value| matches!(value, Value::Text(_) | Value::RichText(_))),
-        );
+        if self.rows.reuses_text_boxes() {
+            for value in row.values.drain(..) {
+                if let Value::Text(text) = value {
+                    self.rows.recycle_text_box(text.into_box());
+                }
+            }
+        } else {
+            self.discard.extend(
+                row.values
+                    .drain(..)
+                    .filter(|value| matches!(value, Value::Text(_) | Value::RichText(_))),
+            );
+        }
         if self.discard.len() >= 4096 {
             crabxl_xlsx::drop_on_worker(std::mem::take(&mut self.discard));
         }
