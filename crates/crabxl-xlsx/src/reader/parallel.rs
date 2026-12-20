@@ -79,7 +79,11 @@ fn worker_count() -> Option<usize> {
 
 /// Parse a block of whole rows. None means the block needs the event reader.
 fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
-    let strings = context.strings.lock().ok()?.clone();
+    let strings = if context.validate_only {
+        None
+    } else {
+        context.strings.lock().ok()?.clone()
+    };
     let mut rows = Vec::new();
     loop {
         let start = bytes.len();
@@ -88,7 +92,7 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
             return Some(rows);
         }
         let after = bytes.strip_prefix(b"<row")?;
-        let end = after.iter().position(|byte| *byte == b'>')?;
+        let end = memchr::memchr(b'>', after)?;
         let (attributes, empty) = match after[..end].strip_suffix(b"/") {
             Some(attributes) => (attributes, true),
             None => (&after[..end], false),
@@ -306,6 +310,7 @@ pub(crate) struct Pipeline {
     consumed: u64,
     input_done: bool,
     in_flight: u64,
+    inline: bool,
 }
 
 impl Pipeline {
@@ -333,11 +338,17 @@ impl Pipeline {
         ))
     }
 
-    /// Start a pipeline that only checks that rows are plain, or None when
-    /// CrabXL may use only one thread.
-    pub(crate) fn validator(limits: &crabxl_core::ResourceLimits) -> Option<Self> {
-        Some(Self::spawn(
-            worker_count()?,
+    /// Start a pipeline that checks that rows are plain. Uses worker threads
+    /// when `parallel` is true and workers are available; otherwise validates
+    /// blocks inline on the calling thread.
+    pub(crate) fn validator(limits: &crabxl_core::ResourceLimits, parallel: bool) -> Self {
+        let workers = if parallel {
+            worker_count().unwrap_or(0)
+        } else {
+            0
+        };
+        Self::spawn(
+            workers,
             Context {
                 options: ReadOptions::default(),
                 capture_dimensions: false,
@@ -348,7 +359,7 @@ impl Pipeline {
                 strings: Mutex::new(None),
                 validate_only: true,
             },
-        ))
+        )
     }
 
     fn spawn(workers: usize, context: Context) -> Self {
@@ -367,6 +378,7 @@ impl Pipeline {
             input_done: false,
             // One block at first; more only while parsing falls behind.
             in_flight: 1,
+            inline: workers == 0,
         }
     }
 
@@ -462,13 +474,18 @@ impl Pipeline {
         let rest = self.carry.split_off(end + b"</row>".len());
         let block = Arc::new(std::mem::replace(&mut self.carry, rest));
         self.blocks.insert(self.sent, Arc::clone(&block));
-        let context = Arc::clone(&self.context);
-        let reply = Reply {
-            index: self.sent,
-            done: self.done.clone(),
-            rows: None,
-        };
-        crate::pool::spawn(move || reply.send(parse_block(&block, &context)));
+        if self.inline {
+            let rows = parse_block(&block, &self.context);
+            self.finished.insert(self.sent, rows);
+        } else {
+            let context = Arc::clone(&self.context);
+            let reply = Reply {
+                index: self.sent,
+                done: self.done.clone(),
+                rows: None,
+            };
+            crate::pool::spawn(move || reply.send(parse_block(&block, &context)));
+        }
         self.sent += 1;
         true
     }

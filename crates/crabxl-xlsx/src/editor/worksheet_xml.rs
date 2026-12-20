@@ -369,11 +369,11 @@ pub(super) fn patch_worksheet<R: Read + Seek, W: Write>(
         if in_data && !in_row && !xml.replaying() {
             if !plain_checked {
                 plain_checked = true;
-                if part_size >= crate::reader::parallel::MIN_PART_BYTES
-                    && model.is_none()
-                    && xml.at_spreadsheet_depth(2)
-                {
-                    plain_rows = crate::reader::parallel::Pipeline::validator(&limits);
+                if model.is_none() && xml.at_spreadsheet_depth(2) {
+                    plain_rows = Some(crate::reader::parallel::Pipeline::validator(
+                        &limits,
+                        part_size >= crate::reader::parallel::MIN_PART_BYTES,
+                    ));
                 }
             }
             use crate::reader::parallel::Block;
