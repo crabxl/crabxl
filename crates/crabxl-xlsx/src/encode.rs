@@ -353,6 +353,30 @@ enum Plain<'a> {
     Text(&'a str),
     Date(&'a crabxl_core::ExcelDateTime),
 }
+const TEXT_NEED_ESCAPE: u8 = 1 << 0;
+const TEXT_PRESERVE: u8 = 1 << 1;
+const TEXT_HAS_EF: u8 = 1 << 2;
+const TEXT_FORBIDDEN: u8 = 1 << 3;
+
+const TEXT_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        table[i] = match i as u8 {
+            b'\t' | b'\n' => TEXT_PRESERVE,
+            b'\r' => TEXT_PRESERVE | TEXT_NEED_ESCAPE,
+            _ => TEXT_FORBIDDEN,
+        };
+        i += 1;
+    }
+    table[b'&' as usize] = TEXT_NEED_ESCAPE;
+    table[b'<' as usize] = TEXT_NEED_ESCAPE;
+    table[b'>' as usize] = TEXT_NEED_ESCAPE;
+    table[b'_' as usize] = TEXT_NEED_ESCAPE;
+    table[0xEF] = TEXT_HAS_EF;
+    table
+};
+
 impl<'a> Plain<'a> {
     #[inline]
     fn of(
@@ -414,40 +438,28 @@ impl<'a> Plain<'a> {
                     .with_cell(address));
                 }
                 let bytes = text.as_bytes();
-                let mut preserve = bytes
-                    .first()
-                    .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                let mut mask = 0u8;
+                for &byte in bytes {
+                    mask |= TEXT_CLASS[byte as usize];
+                }
+                if mask & TEXT_FORBIDDEN != 0 {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "Text contains a character forbidden by XML 1.0",
+                    )
+                    .with_cell(address));
+                }
+                if mask & TEXT_HAS_EF != 0 {
+                    validate_xml_text(text).map_err(|error| error.with_cell(address))?;
+                }
+                let preserve = (mask & TEXT_PRESERVE != 0)
+                    || bytes
+                        .first()
+                        .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
                     || bytes
                         .last()
                         .is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
-                let mut needs_escape = false;
-                let mut has_ef = false;
-                for &byte in bytes {
-                    if byte < b' ' {
-                        match byte {
-                            b'\t' | b'\n' => preserve = true,
-                            b'\r' => {
-                                preserve = true;
-                                needs_escape = true;
-                            }
-                            _ => {
-                                return Err(Error::new(
-                                    ErrorKind::InvalidData,
-                                    "Text contains a character forbidden by XML 1.0",
-                                )
-                                .with_cell(address));
-                            }
-                        }
-                    } else if matches!(byte, b'&' | b'<' | b'>' | b'_') {
-                        needs_escape = true;
-                    } else if byte == 0xEF {
-                        has_ef = true;
-                    }
-                }
-                if has_ef {
-                    validate_xml_text(text).map_err(|error| error.with_cell(address))?;
-                }
-                text_flags = (preserve, needs_escape);
+                text_flags = (preserve, mask & TEXT_NEED_ESCAPE != 0);
             }
             Self::Date(date) => {
                 date_serial = date
@@ -487,6 +499,53 @@ impl<'a> Plain<'a> {
             data.try_reserve_exact(wanted - data.len())
                 .map_err(|error| encode_io_error(io::Error::other(error)))?;
         }
+        let effective_style = match self {
+            Self::Date(date) => date_styles.for_kind(date.kind()).get(),
+            _ => style,
+        };
+        if omit_ref && effective_style == 0 {
+            match self {
+                Self::Empty => data.extend_from_slice(b"<c></c>"),
+                Self::Text(text) => {
+                    let (preserve, needs_escape) = text_flags;
+                    data.extend_from_slice(if preserve {
+                        b"<c t=\"inlineStr\"><is><t xml:space=\"preserve\">"
+                    } else {
+                        b"<c t=\"inlineStr\"><is><t>"
+                    });
+                    if !needs_escape {
+                        data.extend_from_slice(text.as_bytes());
+                    } else {
+                        write_xstring_vec_escaped(data, text.as_bytes());
+                    }
+                    data.extend_from_slice(b"</t></is></c>");
+                }
+                Self::Boolean(value) => data.extend_from_slice(if value {
+                    b"<c t=\"b\"><v>1</v></c>"
+                } else {
+                    b"<c t=\"b\"><v>0</v></c>"
+                }),
+                Self::Integer(value) => {
+                    data.extend_from_slice(b"<c><v>");
+                    let mut buf = itoa::Buffer::new();
+                    data.extend_from_slice(buf.format(value).as_bytes());
+                    data.extend_from_slice(b"</v></c>");
+                }
+                Self::Number(value) => {
+                    data.extend_from_slice(b"<c><v>");
+                    if value.is_finite() {
+                        write_float_vec(data, value);
+                    }
+                    data.extend_from_slice(b"</v></c>");
+                }
+                Self::Date(_) => {
+                    data.extend_from_slice(b"<c><v>");
+                    write_date_serial_vec(data, date_serial)?;
+                    data.extend_from_slice(b"</v></c>");
+                }
+            }
+            return Ok(());
+        }
         if omit_ref {
             data.extend_from_slice(b"<c");
         } else {
@@ -496,10 +555,6 @@ impl<'a> Plain<'a> {
             data.extend_from_slice(row);
             data.push(b'"');
         }
-        let effective_style = match self {
-            Self::Date(date) => date_styles.for_kind(date.kind()).get(),
-            _ => style,
-        };
         if effective_style != 0 {
             data.extend_from_slice(b" s=\"");
             let mut buf = itoa::Buffer::new();
@@ -536,20 +591,13 @@ impl<'a> Plain<'a> {
             Self::Number(value) => {
                 data.extend_from_slice(b"><v>");
                 if value.is_finite() {
-                    write_float(data, value).map_err(encode_io_error)?;
+                    write_float_vec(data, value);
                 }
                 data.extend_from_slice(b"</v></c>");
             }
             Self::Date(_) => {
                 data.extend_from_slice(b"><v>");
-                if date_serial.fract() == 0.0 && date_serial.abs() < 9_007_199_254_740_992.0 {
-                    let mut buf = itoa::Buffer::new();
-                    data.extend_from_slice(buf.format(date_serial as i64).as_bytes());
-                } else if date_serial.fract() == 0.0 {
-                    write!(data, "{date_serial:.0}").map_err(encode_io_error)?;
-                } else {
-                    write_float(data, date_serial).map_err(encode_io_error)?;
-                }
+                write_date_serial_vec(data, date_serial)?;
                 data.extend_from_slice(b"</v></c>");
             }
         }
@@ -868,17 +916,28 @@ pub(crate) fn encode_cell_views_with_dimension<'a>(
     {
         let mut row_number = itoa::Buffer::new();
         let row_digits = row_number.format(index.get() + 1).as_bytes();
-        let header_result = (|| -> io::Result<()> {
-            buffer.write_all(b"<row r=\"")?;
-            buffer.write_all(row_digits)?;
-            buffer.write_all(b"\"")?;
-            if let Some(dimension) = dimension {
-                crate::dimension_codec::write_row_attributes(buffer, dimension)?;
+        if dimension.is_none() && buffer.maximum >= 32 {
+            let data = &mut buffer.data;
+            if data.capacity() < 32 {
+                data.try_reserve(32)
+                    .map_err(|error| encode_io_error(io::Error::other(error)))?;
             }
-            buffer.write_all(b">")
-        })();
-        if let Err(error) = header_result {
-            return Err(encode_io_error(error));
+            data.extend_from_slice(b"<row r=\"");
+            data.extend_from_slice(row_digits);
+            data.extend_from_slice(b"\">");
+        } else {
+            let header_result = (|| -> io::Result<()> {
+                buffer.write_all(b"<row r=\"")?;
+                buffer.write_all(row_digits)?;
+                buffer.write_all(b"\"")?;
+                if let Some(dimension) = dimension {
+                    crate::dimension_codec::write_row_attributes(buffer, dimension)?;
+                }
+                buffer.write_all(b">")
+            })();
+            if let Err(error) = header_result {
+                return Err(encode_io_error(error));
+            }
         }
         let mut expected_column = 0u32;
         let mut count = 0usize;
@@ -1375,6 +1434,32 @@ pub(crate) fn write_xstring(output: &mut impl Write, text: &str) -> io::Result<(
         start = offset + 1;
     }
     output.write_all(&bytes[start..])
+}
+
+/// Fast-path finite float append directly to a `Vec<u8>`.
+#[inline]
+fn write_float_vec(output: &mut Vec<u8>, value: f64) {
+    let mut formatter = zmij::Buffer::new();
+    let text = formatter.format_finite(value).as_bytes();
+    let abs = value.abs();
+    if (abs == 0.0 || (1e-4..1e16).contains(&abs)) && (text.len() <= 16 || !could_tie(value)) {
+        output.extend_from_slice(text);
+        return;
+    }
+    let _ = write_float(output, value);
+}
+
+#[inline]
+fn write_date_serial_vec(output: &mut Vec<u8>, date_serial: f64) -> Result<()> {
+    if date_serial.fract() == 0.0 && date_serial.abs() < 9_007_199_254_740_992.0 {
+        let mut buf = itoa::Buffer::new();
+        output.extend_from_slice(buf.format(date_serial as i64).as_bytes());
+    } else if date_serial.fract() == 0.0 {
+        write!(output, "{date_serial:.0}").map_err(encode_io_error)?;
+    } else {
+        write_float_vec(output, date_serial);
+    }
+    Ok(())
 }
 
 /// Write a finite float with the exact `{:?}` spelling: zmij's shortest digits,

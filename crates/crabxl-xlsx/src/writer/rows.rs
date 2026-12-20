@@ -207,11 +207,14 @@ impl WorkbookWriter {
         // Named only on error: formatting it per row cost an allocation per row.
         let sheet_number = self.sheets.len() + 1;
         let part = move || format!("xl/worksheets/sheet{sheet_number}.xml");
-        let style_allowance = self
-            .options
-            .max_metadata_bytes
-            .saturating_sub(self.catalog_bytes())
-            .saturating_sub(self.pending_link_metadata_bytes);
+        let style_allowance = if self.options.max_metadata_bytes == usize::MAX {
+            usize::MAX
+        } else {
+            self.options
+                .max_metadata_bytes
+                .saturating_sub(self.catalog_bytes())
+                .saturating_sub(self.pending_link_metadata_bytes)
+        };
         let styles = self
             .styles
             .as_mut()
@@ -246,44 +249,49 @@ impl WorkbookWriter {
             },
         )
         .map_err(|error| error.with_part(part()))?;
-        self.flush_column_dimensions()?;
+        if !self.active.as_ref().is_none_or(|s| s.columns_written) {
+            self.flush_column_dimensions()?;
+        }
         let length = self.row_buffer.data.len() as u64;
-        self.check_temp(
-            length
-                + self.pending_link_bytes
-                + self
-                    .active
-                    .as_ref()
-                    .and_then(|sheet| sheet.link_spool.as_ref())
-                    .map_or(0, hyperlinks::LinkSpool::pending_bytes)
-                + self.paused_footers()
-                + self.active.as_ref().map_or(FOOTER.len(), |sheet| {
-                    sheet.footer.as_ref().map_or(FOOTER.len(), Vec::len)
-                }) as u64,
-        )
-        .map_err(|error| error.with_part(part()))?;
+        if self.options.max_temp_bytes != u64::MAX {
+            self.check_temp(
+                length
+                    + self.pending_link_bytes
+                    + self
+                        .active
+                        .as_ref()
+                        .and_then(|sheet| sheet.link_spool.as_ref())
+                        .map_or(0, hyperlinks::LinkSpool::pending_bytes)
+                    + self.paused_footers()
+                    + self.active.as_ref().map_or(FOOTER.len(), |sheet| {
+                        sheet.footer.as_ref().map_or(FOOTER.len(), Vec::len)
+                    }) as u64,
+            )
+            .map_err(|error| error.with_part(part()))?;
+        }
         let active = self
             .active
             .as_mut()
             .ok_or_else(|| state("No active worksheet"))?;
-        if active
-            .bytes
-            .saturating_add(length)
-            .saturating_add(self.pending_link_sheet_bytes)
-            .saturating_add(
-                active
-                    .link_spool
-                    .as_ref()
-                    .map_or(0, hyperlinks::LinkSpool::pending_sheet_bytes),
-            )
-            .saturating_add(active.footer.as_ref().map_or(FOOTER.len(), Vec::len) as u64)
-            > self.options.max_sheet_bytes
+        if self.options.max_sheet_bytes != u64::MAX
+            && active
+                .bytes
+                .saturating_add(length)
+                .saturating_add(self.pending_link_sheet_bytes)
+                .saturating_add(
+                    active
+                        .link_spool
+                        .as_ref()
+                        .map_or(0, hyperlinks::LinkSpool::pending_sheet_bytes),
+                )
+                .saturating_add(active.footer.as_ref().map_or(FOOTER.len(), Vec::len) as u64)
+                > self.options.max_sheet_bytes
         {
             return Err(limit("Writer sheet byte limit exceeded").with_part(part()));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if active.bytes >= 256 * 1024
-            && matches!(active.output, SheetOutput::Raw(_))
+        if matches!(active.output, SheetOutput::Raw(_))
+            && active.bytes >= 256 * 1024
             && active.live_events.is_none()
             && self.live_links.is_none()
             && self.paused.is_empty()
