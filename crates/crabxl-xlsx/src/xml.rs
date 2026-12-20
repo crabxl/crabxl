@@ -430,7 +430,7 @@ impl<B: BufRead> XmlStream<B> {
     /// buffer. Unrecognized XML remains untouched for the normal event reader.
     pub(crate) fn buffered_scalar<T>(
         &mut self,
-        decode: impl FnOnce(&str, &str) -> Result<Option<T>>,
+        decode: impl FnOnce(&[u8], &str) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         self.buffered_element(3, 6, cell_token, decode)
     }
@@ -447,8 +447,8 @@ impl<B: BufRead> XmlStream<B> {
         &mut self,
         depth: usize,
         maximum_depth: usize,
-        recognize: impl FnOnce(&[u8], usize, usize) -> Option<(&str, &str, usize)>,
-        decode: impl FnOnce(&str, &str) -> Result<Option<T>>,
+        recognize: impl FnOnce(&[u8], usize, usize) -> Option<(&[u8], &str, usize)>,
+        decode: impl FnOnce(&[u8], &str) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         self.namespaces.before_event();
         // quick-xml retains the lexical empty start token in read_event_into's
@@ -616,7 +616,7 @@ fn plain_shared_text_token(
     bytes: &[u8],
     maximum: usize,
     cell_maximum: usize,
-) -> Option<(&str, &str, usize)> {
+) -> Option<(&[u8], &str, usize)> {
     if maximum < 5 || !bytes.starts_with(b"<si><t>") {
         return None;
     }
@@ -630,11 +630,11 @@ fn plain_shared_text_token(
     {
         return None;
     }
-    Some(("", std::str::from_utf8(value).ok()?, 7 + length + 9))
+    Some((b"", std::str::from_utf8(value).ok()?, 7 + length + 9))
 }
 
 /// A complete `<c>` with a `<v>` scalar, or a plain inline string.
-fn cell_token(bytes: &[u8], maximum: usize, cell_maximum: usize) -> Option<(&str, &str, usize)> {
+fn cell_token(bytes: &[u8], maximum: usize, cell_maximum: usize) -> Option<(&[u8], &str, usize)> {
     worker_cell_token(bytes, maximum, cell_maximum, false)
 }
 
@@ -645,7 +645,7 @@ pub(crate) fn worker_cell_token(
     maximum: usize,
     cell_maximum: usize,
     entities: bool,
-) -> Option<(&str, &str, usize)> {
+) -> Option<(&[u8], &str, usize)> {
     if maximum < 4 || !(bytes.starts_with(b"<c ") || bytes.starts_with(b"<c>")) {
         return None;
     }
@@ -656,9 +656,11 @@ pub(crate) fn worker_cell_token(
     let header = &bytes[1..end];
     let rest = &bytes[end + 1..];
     if let Some(value) = rest.strip_prefix(b"<v>") {
-        let (header, value, length) = scalar_value_token(header, value, maximum, cell_maximum)?;
+        let (value, length) = scalar_value_token(value, maximum, cell_maximum)?;
         // An inline header over <v> must not reach the inline decoder.
-        return (!header.contains("inlineStr")).then_some((header, value, end + 4 + length));
+        return memchr::memmem::find(header, b"inlineStr")
+            .is_none()
+            .then_some((header, value, end + 4 + length));
     }
     if bytes.starts_with(b"<c ") {
         let (header, value, length) =
@@ -707,7 +709,7 @@ fn inline_text_token<'a>(
     maximum: usize,
     cell_maximum: usize,
     entities: bool,
-) -> Option<(&'a str, &'a str, usize)> {
+) -> Option<(&'a [u8], &'a str, usize)> {
     let open = [
         b"<is><t>".as_slice(),
         b"<is><t xml:space=\"preserve\">".as_slice(),
@@ -729,19 +731,10 @@ fn inline_text_token<'a>(
     {
         return None;
     }
-    Some((
-        std::str::from_utf8(header).ok()?,
-        std::str::from_utf8(value).ok()?,
-        open + length + 13,
-    ))
+    Some((header, std::str::from_utf8(value).ok()?, open + length + 13))
 }
 
-fn scalar_value_token<'a>(
-    header: &'a [u8],
-    tail: &'a [u8],
-    maximum: usize,
-    cell_maximum: usize,
-) -> Option<(&'a str, &'a str, usize)> {
+fn scalar_value_token(tail: &[u8], maximum: usize, cell_maximum: usize) -> Option<(&str, usize)> {
     let length = memchr::memchr(b'<', tail)?;
     if length.saturating_add(1) > maximum
         || length > cell_maximum
@@ -750,20 +743,14 @@ fn scalar_value_token<'a>(
         return None;
     }
     let value = &tail[..length];
-    if !header.is_ascii()
-        || !value.iter().all(|byte| {
-            byte.is_ascii_digit()
-                || byte.is_ascii_whitespace()
-                || matches!(byte, b'+' | b'-' | b'.' | b'e' | b'E')
-        })
-    {
+    if !value.iter().all(|byte| {
+        byte.is_ascii_digit()
+            || byte.is_ascii_whitespace()
+            || matches!(byte, b'+' | b'-' | b'.' | b'e' | b'E')
+    }) {
         return None;
     }
-    Some((
-        std::str::from_utf8(header).ok()?,
-        std::str::from_utf8(value).ok()?,
-        length + 8,
-    ))
+    Some((std::str::from_utf8(value).ok()?, length + 8))
 }
 
 pub(crate) fn attribute(e: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>> {

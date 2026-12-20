@@ -275,21 +275,29 @@ impl CellHeader {
                 });
             };
             let end = tail.iter().position(|byte| byte == quote)?;
-            let value = std::str::from_utf8(&tail[..end]).ok()?;
-            if !spaced || value.contains(['&', '\t', '\n', '\r']) {
+            let value = &tail[..end];
+            if !spaced
+                || value
+                    .iter()
+                    .any(|byte| matches!(byte, b'&' | b'\t' | b'\n' | b'\r'))
+            {
                 return None;
             }
             match name {
-                b'r' if address.is_none() => address = Some(value.parse().ok()?),
+                b'r' if address.is_none() => {
+                    address = Some(std::str::from_utf8(value).ok()?.parse().ok()?)
+                }
                 b's' if style.is_none() => {
-                    style = Some(crabxl_core::StyleId::new(value.parse().ok()?));
+                    style = Some(crabxl_core::StyleId::new(
+                        std::str::from_utf8(value).ok()?.parse().ok()?,
+                    ));
                 }
                 b't' if kind.is_none() => {
                     kind = Some(match value {
-                        "n" => ScalarKind::Numeric,
-                        "b" => ScalarKind::Boolean,
-                        "s" => ScalarKind::SharedText,
-                        "inlineStr" => ScalarKind::InlineText,
+                        b"n" => ScalarKind::Numeric,
+                        b"b" => ScalarKind::Boolean,
+                        b"s" => ScalarKind::SharedText,
+                        b"inlineStr" => ScalarKind::InlineText,
                         _ => return None,
                     });
                 }

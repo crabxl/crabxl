@@ -128,7 +128,7 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     true,
                 )?;
                 bytes = &bytes[consumed..];
-                let header = CellHeader::buffered(header.as_bytes(), index, next_column)?;
+                let header = CellHeader::buffered(header, index, next_column)?;
                 let address = header.address;
                 if address.row != index || address.column.get() < next_column {
                     return None;
@@ -563,6 +563,21 @@ mod tests {
                 panic!("expected plain shared text");
             };
             assert_eq!(text.shared_string_index(), Some(1));
+        }
+    }
+
+    #[test]
+    fn non_ascii_cell_headers_leave_the_block_to_the_event_reader() {
+        for tag in [
+            b"c r=\"A\xff1\"".as_slice(),
+            b"c s=\"\xff\"".as_slice(),
+            b"c t=\"\xff\"".as_slice(),
+            "c r=\"Ａ1\"".as_bytes(),
+        ] {
+            let mut xml = br#"<row r="1"><"#.to_vec();
+            xml.extend_from_slice(tag);
+            xml.extend_from_slice(b"><v>1</v></c></row>");
+            assert!(parse_block(&xml, &context(false)).is_none());
         }
     }
 

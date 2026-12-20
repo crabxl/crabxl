@@ -346,7 +346,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
         let parsed = self
             .xml
             .buffered_scalar(|content, value| {
-                let Some(header) = CellHeader::buffered(content.as_bytes(), row, column) else {
+                let Some(header) = CellHeader::buffered(content, row, column) else {
                     return Ok(None);
                 };
                 if !matches!(
