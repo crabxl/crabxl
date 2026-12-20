@@ -1034,3 +1034,51 @@ fn advanced_workbook_and_worksheet_editing_api_round_trips() {
     let mut book = reopen(&mut book);
     assert!(!book.is_protected().unwrap());
 }
+
+#[cfg(feature = "calc")]
+#[test]
+fn range_functions_calculate_on_added_and_renamed_sheets() {
+    let formulas = [
+        ("C1", "SUM(B2:B4)"),
+        ("C2", "B2+B3+B4"),
+        ("C3", "AVERAGE(B2:B4)"),
+        ("C4", "COUNT(B2:B4)"),
+        ("C5", "SUMIF(B2:B4,\">15\")"),
+        ("C6", "VLOOKUP(\"y\",A2:B4,2,FALSE)"),
+        ("C7", "INDEX(B2:B4,3)"),
+        ("C8", "SUM(Data!B2:B4)"),
+    ];
+    let expected = [60, 60, 20, 3, 50, 20, 30, 60].map(Value::from);
+    let fill = |sheet: &mut crabxl::Worksheet<'_>| {
+        for (row, (key, number)) in [("x", 10), ("y", 20), ("z", 30)].into_iter().enumerate() {
+            sheet
+                .set_value(format!("A{}", row + 2).as_str(), key)
+                .unwrap();
+            sheet
+                .set_value(format!("B{}", row + 2).as_str(), number)
+                .unwrap();
+        }
+        for (at, formula) in formulas {
+            sheet.set_formula(at, formula).unwrap();
+        }
+    };
+    let check = |book: &mut Workbook, name: &str| {
+        book.calculate().unwrap();
+        let mut sheet = book.worksheet(name).unwrap();
+        let values: Vec<Value> = formulas
+            .iter()
+            .map(|(at, _)| sheet.value(*at).unwrap())
+            .collect();
+        assert_eq!(values, expected, "{name}");
+    };
+
+    let mut book = Workbook::new().unwrap();
+    fill(&mut book.add_worksheet("Data").unwrap());
+    check(&mut book, "Data");
+
+    let mut book = reopen(&mut book);
+    let mut sheet = book.worksheet("Data").unwrap();
+    sheet.rename("Renamed").unwrap();
+    sheet.set_formula("C8", "SUM(Renamed!B2:B4)").unwrap();
+    check(&mut book, "Renamed");
+}

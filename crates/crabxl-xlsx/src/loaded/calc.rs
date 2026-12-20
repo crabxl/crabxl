@@ -46,8 +46,10 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         };
         for index in 0..self.sheets.len() {
             let sheet = &self.sheets[index];
-            let (id, name) = (sheet.id, sheet.name.clone());
-            let position = calculation.add_sheet(&name)?;
+            // The source name finds the sheet's stored cells; formulas use the
+            // current name, which differs for added and renamed sheets.
+            let (id, source) = (sheet.id, sheet.name.clone());
+            let position = calculation.add_sheet(self.bank.sheet(id)?.name())?;
             if sheet.kind != crate::SheetKind::Worksheet {
                 continue;
             }
@@ -59,7 +61,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 // Pending edits replace the source cells at their addresses.
                 let pending: HashMap<CellAddress, Cell> = self
                     .editor
-                    .pending_cells(&name)
+                    .pending_cells(&source)
                     .map(|cell| (cell.address, cell.clone()))
                     .collect();
                 let maximum = self
@@ -76,7 +78,7 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
                 read.cell_metadata_policy =
                     crabxl_core::CellMetadataReadPolicy::RetainAllReferences;
                 let mut rows = self.editor.book.rows_with_catalog_allowance(
-                    &name,
+                    &source,
                     read,
                     Some(maximum),
                     self.bank.style_catalog(),
