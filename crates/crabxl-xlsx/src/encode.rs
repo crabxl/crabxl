@@ -1321,6 +1321,7 @@ pub struct RowCells<'a> {
     encoding: ValueEncoding,
     annotation_maxima: (usize, usize),
     cached_date_style: Option<(u32, bool)>,
+    has_dates: bool,
 }
 
 impl<'a> RowCells<'a> {
@@ -1397,6 +1398,7 @@ impl<'a> RowCells<'a> {
             encoding,
             annotation_maxima: (0, 0),
             cached_date_style: None,
+            has_dates: false,
         })
     }
 
@@ -1548,6 +1550,7 @@ impl<'a> RowCells<'a> {
         date: &crabxl_core::ExcelDateTime,
         style: crabxl_core::StyleId,
     ) -> Result<()> {
+        self.has_dates = true;
         let style_id = style.get();
         if style_id as usize >= self.style_count {
             let col = crabxl_core::ColumnIndex::new(self.next_column)?;
@@ -1609,6 +1612,9 @@ impl<'a> RowCells<'a> {
 
     /// Write any [`CellValue`] with the given registered style ID at the current column.
     pub fn value(&mut self, value: &CellValue, style: crabxl_core::StyleId) -> Result<()> {
+        if matches!(value, CellValue::DateTime(_)) {
+            self.has_dates = true;
+        }
         let style_id = style.get();
         if style_id as usize >= self.style_count {
             let col = crabxl_core::ColumnIndex::new(self.next_column)?;
@@ -1701,6 +1707,11 @@ impl<'a> RowCells<'a> {
             );
         }
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn has_dates(&self) -> bool {
+        self.has_dates
     }
 
     pub(crate) fn finish(self) -> Result<(usize, (usize, usize))> {

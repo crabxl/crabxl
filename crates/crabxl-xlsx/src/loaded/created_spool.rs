@@ -49,6 +49,7 @@ pub(crate) struct CreatedSheetSpool {
     next_row: u32,
     cell_count: usize,
     epoch: DateEpoch,
+    has_dates: bool,
     date_styles: [Option<StyleId>; 4],
 }
 
@@ -69,6 +70,7 @@ impl CreatedSheetSpool {
             next_row: 0,
             cell_count: 0,
             epoch,
+            has_dates: false,
             date_styles: [None; 4],
         })
     }
@@ -86,7 +88,7 @@ impl CreatedSheetSpool {
     }
 
     pub(crate) fn has_dates(&self) -> bool {
-        self.date_styles.iter().any(Option::is_some)
+        self.has_dates
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -154,7 +156,7 @@ impl CreatedSheetSpool {
             data: in_buf,
             maximum: start.saturating_add(limits.max_row_bytes),
         };
-        let result = (|| -> Result<usize> {
+        let result = (|| -> Result<(usize, bool)> {
             let mut cells = RowCells::start_append(
                 &mut buffer,
                 index,
@@ -165,6 +167,7 @@ impl CreatedSheetSpool {
                 encoding,
             )?;
             f(&mut cells)?;
+            let row_has_dates = cells.has_dates();
             let (row_cells, _) = cells.finish()?;
             if row_cells > max_new_cells {
                 return Err(Error::new(
@@ -172,10 +175,10 @@ impl CreatedSheetSpool {
                     "Worksheet cell limit exceeded",
                 ));
             }
-            Ok(row_cells)
+            Ok((row_cells, row_has_dates))
         })();
         match result {
-            Ok(row_cells) => {
+            Ok((row_cells, row_has_dates)) => {
                 let added = (buffer.data.len() - start) as u64;
                 spool.restore_in_buf(buffer.data);
                 spool.commit_in_buf_bytes(added).map_err(|error| {
@@ -183,6 +186,7 @@ impl CreatedSheetSpool {
                 })?;
                 self.next_row += 1;
                 self.cell_count = self.cell_count.saturating_add(row_cells);
+                self.has_dates |= row_has_dates;
                 Ok(index)
             }
             Err(error) => {
