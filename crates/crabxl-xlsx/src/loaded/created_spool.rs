@@ -47,6 +47,7 @@ pub(crate) enum CreatedSpoolArchive<'a> {
 pub(crate) struct CreatedSheetSpool {
     state: CreatedSpoolState,
     next_row: u32,
+    cell_count: usize,
     epoch: DateEpoch,
     date_styles: [Option<StyleId>; 4],
 }
@@ -66,9 +67,14 @@ impl CreatedSheetSpool {
         Ok(Self {
             state: CreatedSpoolState::Open(Box::new(spool)),
             next_row: 0,
+            cell_count: 0,
             epoch,
             date_styles: [None; 4],
         })
+    }
+
+    pub(crate) fn cell_count(&self) -> usize {
+        self.cell_count
     }
 
     pub(crate) fn epoch(&self) -> DateEpoch {
@@ -121,9 +127,8 @@ impl CreatedSheetSpool {
         &mut self,
         styles: StyleContext<'_>,
         encoding: ValueEncoding,
-        max_row_bytes: usize,
-        max_cell_bytes: usize,
-        max_row_cells: usize,
+        limits: ResourceLimits,
+        max_new_cells: usize,
         f: impl FnOnce(&mut RowCells<'_>) -> Result<()>,
     ) -> Result<RowIndex> {
         let index = RowIndex::new(self.next_row)?;
@@ -139,30 +144,37 @@ impl CreatedSheetSpool {
         let start = in_buf.len();
         let mut buffer = RowBuffer {
             data: in_buf,
-            maximum: start.saturating_add(max_row_bytes),
+            maximum: start.saturating_add(limits.max_row_bytes),
         };
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<usize> {
             let mut cells = RowCells::start_append(
                 &mut buffer,
                 index,
                 None,
-                max_cell_bytes,
-                max_row_cells,
+                limits.max_cell_bytes,
+                limits.max_row_cells,
                 styles,
                 encoding,
             )?;
             f(&mut cells)?;
-            cells.finish()?;
-            Ok(())
+            let (row_cells, _) = cells.finish()?;
+            if row_cells > max_new_cells {
+                return Err(Error::new(
+                    ErrorKind::LimitExceeded,
+                    "Worksheet cell limit exceeded",
+                ));
+            }
+            Ok(row_cells)
         })();
         match result {
-            Ok(()) => {
+            Ok(row_cells) => {
                 let added = (buffer.data.len() - start) as u64;
                 spool.restore_in_buf(buffer.data);
                 spool.commit_in_buf_bytes(added).map_err(|error| {
                     Error::caused_by(ErrorKind::Io, "Cannot commit worksheet spool row", error)
                 })?;
                 self.next_row += 1;
+                self.cell_count = self.cell_count.saturating_add(row_cells);
                 Ok(index)
             }
             Err(error) => {

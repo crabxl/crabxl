@@ -736,6 +736,14 @@ impl<R: Read + Seek> LoadedWorkbook<R> {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn total_cell_count(&self) -> usize {
+        self.sheets
+            .iter()
+            .filter_map(|sheet| sheet.created_spool.as_ref())
+            .map(created_spool::CreatedSheetSpool::cell_count)
+            .fold(self.bank.cell_count(), usize::saturating_add)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn materialize_created_spool(&mut self, index: usize) -> Result<()> {
         let Some(mut spool) = self.sheets[index].created_spool.take() else {
             return Ok(());
