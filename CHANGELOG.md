@@ -6,7 +6,7 @@ Before version 1.0, a minor version can change the public API.
 The Python package has its own
 [changelog](https://github.com/crabxl/crabxl-python/blob/main/CHANGELOG.md).
 
-## [0.4.3]
+## [0.5.0]
 
 ### Added
 
@@ -17,6 +17,9 @@ The Python package has its own
   sink without buffering an intermediate `crabxl_core::Row`.
 - `crabxl_core::CellValue::text_inline` stores short strings inline without a
   temporary `String`/`Box<str>` allocation.
+- `Number::as_integer` returns stored `i64` values.
+- `CreatedSpools`, `write_workbook_with_spools`, `RowWriter` constructors, and
+  `Worksheet::append_row_with`.
 
 ### Changed
 
@@ -24,6 +27,16 @@ The Python package has its own
   draining an intermediate `crabxl_core::Row`.
 - Inline string decoding on the reader fast paths avoids redundant `String` and
   `Box<str>` allocations for short text.
+- Improved reading and writing performance with compact shared strings,
+  `PartStream` buffered DEFLATE reads, `DirectSheetStream` encoding, and
+  single-pass `calc` dependency graph builds.
+
+### Fixed
+
+- Enforce cell limits and memory budgets accurately on fallback rows,
+  `CreatedSheetSpool`, and `PartStream`.
+
+## [0.4.3]
 
 ### Fixed
 
@@ -310,6 +323,7 @@ First release.
   or more are compressed on up to four threads.
 - The `quickstart` example.
 
+[0.5.0]: https://github.com/crabxl/crabxl/releases/tag/0.5.0
 [0.4.3]: https://github.com/crabxl/crabxl/releases/tag/0.4.3
 [0.4.2]: https://github.com/crabxl/crabxl/releases/tag/0.4.2
 [0.4.1]: https://github.com/crabxl/crabxl/releases/tag/0.4.1
