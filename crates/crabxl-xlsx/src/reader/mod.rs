@@ -8,6 +8,8 @@ mod metadata;
 pub(crate) mod parallel;
 mod rows;
 mod values;
+mod visit;
+pub use visit::BorrowedValue;
 
 use crate::package::part_stream::PartStream;
 use crate::xml::{Scope, XmlStream, append_xml_text};

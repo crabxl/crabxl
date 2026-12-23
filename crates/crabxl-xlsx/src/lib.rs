@@ -20,7 +20,7 @@ pub use adaptive::{AdaptiveRead, ReadData};
 pub use created_spools::CreatedSpools;
 pub use package::resolve_relationship_targets;
 pub use package::{SheetInfo, SheetKind, WorkbookReader};
-pub use reader::Rows;
+pub use reader::{BorrowedValue, Rows};
 
 pub use encode::RowCells;
 pub use writer::{

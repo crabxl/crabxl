@@ -36,7 +36,7 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                 if self.value_buffer.is_empty() && matches!(kind, ScalarKind::Text) {
                     CellValue::Empty
                 } else {
-                    CellValue::text(self.value_buffer.as_str())
+                    CellValue::text_inline(self.value_buffer.as_str())
                 },
             );
         }

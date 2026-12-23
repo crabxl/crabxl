@@ -168,6 +168,14 @@ impl CompactStrings {
         self.text.get(start as usize..end as usize).map(Item::Text)
     }
 
+    #[inline]
+    pub(super) fn plain_str(&self, id: usize) -> Option<&str> {
+        match self.item(id)? {
+            Item::Text(text) => Some(text),
+            Item::Special(_) => None,
+        }
+    }
+
     pub(super) fn entries(&self) -> impl Iterator<Item = Result<EntryView<'_>>> {
         (0..self.ends.len()).map(|id| match self.item(id).ok_or_else(unsupported)? {
             Item::Text(text) => Ok(EntryView::Text(text)),

@@ -749,8 +749,9 @@ pub(crate) fn store_core_cell(
         other => {
             let (v, formula) = from_core(other);
             if let Some(formula) = formula {
-                if formulas.len() < width {
-                    formulas.resize(width, None);
+                let target = width.max(column + 1);
+                if formulas.len() < target {
+                    formulas.resize(target, None);
                 }
                 formulas[column] = Some(formula);
             }

@@ -426,6 +426,46 @@ impl<B: BufRead> XmlStream<B> {
         self.byte_limit - self.reader.get_ref().part_remaining
     }
 
+    /// Borrow buffered bytes directly when the parser is clean at spreadsheet
+    /// `depth`, allowing zero-copy row scanning.
+    #[inline(always)]
+    pub(crate) fn buffered_bytes(
+        &mut self,
+        depth: usize,
+        maximum_depth: usize,
+    ) -> Result<Option<&[u8]>> {
+        self.namespaces.before_event();
+        if self.depth != depth
+            || self.namespaces.default.scope() != Scope::Spreadsheet
+            || self.buffer.ends_with(b"/>")
+            || self.limits.max_xml_depth < maximum_depth
+        {
+            return Ok(None);
+        }
+        self.reader.get_mut().event_remaining = usize::MAX;
+        let bytes = self.reader.get_mut().fill_buf().map_err(|cause| {
+            let limited = cause
+                .get_ref()
+                .is_some_and(|source| source.is::<BudgetExceeded>());
+            Error::caused_by(
+                if limited {
+                    ErrorKind::LimitExceeded
+                } else {
+                    ErrorKind::Xml
+                },
+                "Cannot inspect buffered XML",
+                cause,
+            )
+            .with_part(self.part.clone())
+        })?;
+        Ok(Some(bytes))
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume_bytes(&mut self, consumed: usize) {
+        self.reader.stream().consume(consumed);
+    }
+
     /// Decode a complete balanced scalar cell already present in the input
     /// buffer. Unrecognized XML remains untouched for the normal event reader.
     pub(crate) fn buffered_scalar<T>(

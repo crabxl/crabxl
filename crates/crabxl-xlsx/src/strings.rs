@@ -602,6 +602,31 @@ impl SharedStrings {
         self.stats.entries += 1;
         Ok(())
     }
+    /// Borrow an in-memory plain shared string without cloning an `Arc` or
+    /// allocating. Returns `None` when the entry is spooled to disk or rich text.
+    #[inline]
+    pub(crate) fn get_plain_str(&self, id: u64) -> Option<&str> {
+        if id >= self.stats.entries || self.disk.is_some() {
+            return None;
+        }
+        if let Some(compact) = &self.compact {
+            return compact.plain_str(id as usize);
+        }
+        if self.stats.rich_text_preserved {
+            match self.memory.get(id as usize)? {
+                Entry::SharedText(payload) => Some(payload.as_str()),
+                _ => None,
+            }
+        } else if self.share_values {
+            self.shared_memory
+                .get(id as usize)?
+                .as_deref()
+                .map(CellText::as_str)
+        } else {
+            self.plain_memory.get(id as usize)?.as_deref()
+        }
+    }
+
     pub(crate) fn get(
         &mut self,
         id: u64,

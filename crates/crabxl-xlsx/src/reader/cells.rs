@@ -404,9 +404,12 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
                     ScalarKind::SharedText => {
                         shared_string_id(value.trim_ascii()).map(BufferedValue::SharedText)
                     }
-                    ScalarKind::InlineText => Ok(BufferedValue::Direct(CellValue::text(
-                        crate::encode::decode_xstring(value).unwrap_or_else(|| value.to_owned()),
-                    ))),
+                    ScalarKind::InlineText => Ok(BufferedValue::Direct(
+                        match crate::encode::decode_xstring(value) {
+                            Some(decoded) => CellValue::text(decoded),
+                            None => CellValue::text_inline(value),
+                        },
+                    )),
                     _ => return Ok(None),
                 }
                 .map_err(|error| error.with_cell(address))?;

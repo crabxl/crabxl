@@ -50,6 +50,42 @@ impl RowSink for Row {
     }
 }
 
+struct CallbackRow<'a, F> {
+    index: RowIndex,
+    len: usize,
+    on_cell: &'a mut F,
+}
+
+impl<F: FnMut(Cell)> RowSink for CallbackRow<'_, F> {
+    fn begin(&mut self, index: RowIndex) {
+        self.index = index;
+    }
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn buffer_capacity(&self) -> Option<usize> {
+        None
+    }
+    fn reserve(&mut self, _: usize) -> Result<usize> {
+        Ok(self.len + 1)
+    }
+    fn push<R: Read + Seek>(&mut self, _: &mut Rows<'_, R>, cell: Cell) -> Result<()> {
+        (self.on_cell)(cell);
+        self.len += 1;
+        Ok(())
+    }
+    fn take_cells<R: Read + Seek>(&mut self, _: &mut Rows<'_, R>, cells: Vec<Cell>) -> Result<()> {
+        for cell in cells {
+            (self.on_cell)(cell);
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
 struct WorksheetRow<'a> {
     sheet: &'a mut crabxl_core::Worksheet,
     len: usize,
@@ -141,6 +177,49 @@ impl<'a, R: Read + Seek> Rows<'a, R> {
             self.row_payload_bytes = 0;
         }
         Ok(())
+    }
+
+    /// Stream cells of the next row directly to `on_cell` without buffering
+    /// them in an intermediate `Row` vector.
+    ///
+    /// Returns `Ok(Some(row_index))` for a decoded row, or `Ok(None)` at EOF.
+    pub fn read_row_with(&mut self, mut on_cell: impl FnMut(Cell)) -> Result<Option<RowIndex>> {
+        if let Some(pending) = self.pending.take() {
+            let index = pending.index;
+            for cell in pending.cells {
+                on_cell(cell);
+            }
+            return Ok(Some(index));
+        }
+        if self.exhausted {
+            return Ok(None);
+        }
+        if self.options.stop_after_last_row
+            && self
+                .options
+                .rows
+                .as_ref()
+                .is_some_and(|range| self.last_row.is_some_and(|last| last >= *range.end()))
+        {
+            self.exhausted = true;
+            return Ok(None);
+        }
+        let mut sink = CallbackRow {
+            index: RowIndex::new(0)?,
+            len: 0,
+            on_cell: &mut on_cell,
+        };
+        let result = self
+            .read_row_impl(&mut sink)
+            .map_err(|error| error.with_part(self.xml.part()));
+        match result {
+            Ok(true) => Ok(Some(sink.index)),
+            Ok(false) => Ok(None),
+            Err(error) => {
+                self.exhausted = true;
+                Err(error)
+            }
+        }
     }
 
     /// Fill a caller-owned sparse row buffer, retaining its allocation for reuse.

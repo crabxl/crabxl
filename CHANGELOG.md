@@ -8,6 +8,23 @@ The Python package has its own
 
 ## [0.4.3]
 
+### Added
+
+- `read::Reader::visit_cells`, `crabxl_xlsx::Rows::visit_cells`, and
+  `BorrowedValue` stream plain worksheet rows using borrowed slices with zero
+  per-cell `Arc<CellText>` allocations, falling back cleanly for complex XML.
+- `crabxl_xlsx::Rows::read_row_with` streams decoded cells directly to a caller
+  sink without buffering an intermediate `crabxl_core::Row`.
+- `crabxl_core::CellValue::text_inline` stores short strings inline without a
+  temporary `String`/`Box<str>` allocation.
+
+### Changed
+
+- `read::Rows::read_into` writes cells directly into `Row` buffers instead of
+  draining an intermediate `crabxl_core::Row`.
+- Inline string decoding on the reader fast paths avoids redundant `String` and
+  `Box<str>` allocations for short text.
+
 ### Fixed
 
 - Read workbooks whose content type is declared by extension in

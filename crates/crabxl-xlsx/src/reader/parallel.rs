@@ -208,9 +208,11 @@ fn parse_block(mut bytes: &[u8], context: &Context) -> Option<Vec<ParsedRow>> {
                     ScalarKind::InlineText => {
                         crate::encode::validate_xml_text(raw).ok()?;
                         let text = crate::xml::unescape_predefined(raw)?;
-                        let text = crate::encode::decode_xstring(&text)
-                            .unwrap_or_else(|| text.into_owned());
-                        BufferedValue::Direct(date(crabxl_core::CellValue::text(text))?)
+                        let cell_value = match crate::encode::decode_xstring(&text) {
+                            Some(decoded) => crabxl_core::CellValue::text(decoded),
+                            None => crabxl_core::CellValue::text_inline(&text),
+                        };
+                        BufferedValue::Direct(date(cell_value)?)
                     }
                     _ => return None,
                 };

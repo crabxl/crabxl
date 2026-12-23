@@ -120,6 +120,11 @@ impl CellValue {
     pub fn text(value: impl Into<Box<str>>) -> Self {
         Self::Text(Arc::new(CellText::new(value)))
     }
+    /// Construct an owned text value from a slice without allocating a temporary
+    /// `String`/`Box<str>` when the text fits inline.
+    pub fn text_inline(value: &str) -> Self {
+        Self::Text(Arc::new(CellText::from_str_inline(value)))
+    }
     /// Retain immutable shared text without copying its UTF-8 payload.
     pub fn shared_text(value: Arc<str>) -> Self {
         Self::Text(Arc::new(CellText::from_shared(value)))

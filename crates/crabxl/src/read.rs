@@ -23,6 +23,7 @@ use crate::value::{Formula, Value, store_core_cell};
 use crate::workbook::{OpenOptions, Source};
 use crate::{Error, ErrorKind, Result};
 use crabxl_core::{ColumnIndex, RowIndex};
+pub use crabxl_xlsx::BorrowedValue;
 use crabxl_xlsx::WorkbookReader;
 use std::path::Path;
 
@@ -103,6 +104,66 @@ impl Reader {
             .map(|sheet| sheet.name().to_owned())
             .collect()
     }
+    /// Visit every selected cell in order using borrowed slices on plain rows,
+    /// avoiding per-cell `Arc<CellText>` and intermediate row allocations.
+    pub fn visit_cells(
+        &mut self,
+        sheet: &str,
+        options: &RowOptions,
+        visit: impl FnMut(u32, u32, BorrowedValue<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let name = self
+            .inner
+            .sheets()
+            .iter()
+            .find(|info| info.name().eq_ignore_ascii_case(sheet))
+            .map(|info| info.name().to_owned())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::SheetNotFound,
+                    format!("No sheet named '{sheet}'"),
+                )
+            })?;
+        let first = options.skip_rows;
+        let last = match options.max_rows {
+            Some(count) => first
+                .saturating_add(count)
+                .saturating_sub(1)
+                .min(crabxl_core::MAX_ROWS - 1),
+            None => crabxl_core::MAX_ROWS - 1,
+        };
+        let engine = crabxl_core::ReadOptions {
+            rows: (options.skip_rows > 0 || options.max_rows.is_some())
+                .then(|| -> Result<_> { Ok(RowIndex::new(first)?..=RowIndex::new(last)?) })
+                .transpose()?,
+            stop_after_last_row: options.max_rows.is_some(),
+            columns: options
+                .columns
+                .map(|span| -> Result<_> {
+                    Ok(ColumnIndex::new(span.start)?
+                        ..=ColumnIndex::new(span.start + span.count - 1)?)
+                })
+                .transpose()?,
+            exact_numbers: self.exact_numbers,
+            rich_text: true,
+            ..Default::default()
+        };
+        if options.max_rows == Some(0) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "max_rows must be at least 1",
+            ));
+        }
+        let mut rows = if crabxl_xlsx::max_threads() == 1 {
+            self.inner.rows_with_reusable_text(&name, engine)
+        } else {
+            self.inner.rows_with_options(&name, engine)
+        }
+        .map_err(|error| error.with_sheet(&name))?;
+        rows.visit_cells(visit)
+            .map_err(|error| error.with_sheet(&name))
+    }
+
     /// The rows of a worksheet that hold at least one cell, in order.
     pub fn rows(&mut self, sheet: &str, options: &RowOptions) -> Result<Rows<'_>> {
         let name = self
@@ -156,7 +217,6 @@ impl Reader {
         Ok(Rows {
             rows,
             columns: options.columns,
-            buffer: crabxl_core::Row::new(RowIndex::new(0)?),
             sheet: name,
             discard: Vec::new(),
         })
@@ -168,7 +228,6 @@ impl Reader {
 pub struct Rows<'a> {
     rows: crabxl_xlsx::Rows<'a, Box<dyn Source>>,
     columns: Option<Span>,
-    buffer: crabxl_core::Row,
     sheet: String,
     /// Earlier rows' text, freed in batches on a worker thread: freeing
     /// what workers allocated is slow on the reading thread.
@@ -179,14 +238,6 @@ impl Rows<'_> {
     /// Read the next row into `row`, reusing its memory. Returns `false`
     /// after the last row.
     pub fn read_into(&mut self, row: &mut Row) -> Result<bool> {
-        if !self
-            .rows
-            .read_row_into(&mut self.buffer)
-            .map_err(|error| error.with_sheet(&self.sheet))?
-        {
-            return Ok(false);
-        }
-        row.index = self.buffer.index.get();
         if !row.values.is_empty() {
             if self.rows.reuses_text_boxes() {
                 for value in &mut row.values {
@@ -212,32 +263,32 @@ impl Rows<'_> {
         if !row.formulas.is_empty() {
             row.formulas.clear();
         }
-        let (first, width) = match self.columns {
+        let (first, fixed_width) = match self.columns {
             Some(span) => (span.start, span.count as usize),
-            None => (
-                0,
-                self.buffer
-                    .cells
-                    .last()
-                    .map_or(0, |cell| cell.address.column.get() as usize + 1),
-            ),
+            None => (0, 0),
         };
+        let values = &mut row.values;
+        let formulas = &mut row.formulas;
+        if fixed_width > 0 && values.capacity() < fixed_width {
+            values.reserve(fixed_width);
+        }
+        let Some(row_index) = self
+            .rows
+            .read_row_with(|cell| {
+                let column = (cell.address.column.get() - first) as usize;
+                store_core_cell(cell.value, values, formulas, column, fixed_width);
+            })
+            .map_err(|error| error.with_sheet(&self.sheet))?
+        else {
+            return Ok(false);
+        };
+        row.index = row_index.get();
         row.first_column = first;
-        if row.values.capacity() < width {
-            row.values.reserve(width);
+        if fixed_width > 0 && values.len() < fixed_width {
+            values.resize(fixed_width, Value::Blank);
         }
-        for cell in self.buffer.cells.drain(..) {
-            let column = (cell.address.column.get() - first) as usize;
-            store_core_cell(
-                cell.value,
-                &mut row.values,
-                &mut row.formulas,
-                column,
-                width,
-            );
-        }
-        if self.columns.is_some() && row.values.len() < width {
-            row.values.resize(width, Value::Blank);
+        if !formulas.is_empty() && formulas.len() < values.len() {
+            formulas.resize(values.len(), None);
         }
         Ok(true)
     }
