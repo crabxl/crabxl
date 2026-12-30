@@ -15,7 +15,7 @@ crabxl-core = { path = "crates/crabxl-core", version = "=0.5.0" }
 crabxl-calc = { path = "crates/crabxl-calc", version = "=0.5.0" }
 crabxl-xlsx = { path = "crates/crabxl-xlsx", version = "=0.5.0", default-features = false }
 zip = { version = "9.3", default-features = false }
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 fast-float2 = "0.2"
 percent-encoding = "2.3"
 tempfile = "3.27"
