@@ -9,8 +9,8 @@ homepage.workspace = true
 description = "Formula calculation for CrabXL workbooks."
 [dependencies]
 crabxl-core.workspace = true
-formualizer-workbook = { version = "0.17", default-features = false }
-formualizer-eval = { version = "0.17", default-features = false }
+formualizer-workbook = { version = "0.18", default-features = false }
+formualizer-eval = { version = "0.18", default-features = false }
 formualizer-parse = "4.4"
 formualizer-common = "4.4"
 

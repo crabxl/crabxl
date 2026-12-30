@@ -302,9 +302,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "num-traits",
@@ -392,7 +392,8 @@ dependencies = [
  "crabxl-core",
  "crabxl-xlsx",
  "formualizer-common",
- "formualizer-eval",
+ "formualizer-eval 0.17.1",
+ "formualizer-eval 0.18.0",
  "formualizer-parse",
  "formualizer-workbook",
 ]
@@ -530,9 +531,9 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "formualizer-common"
-version = "4.4.1"
+version = "4.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dfe7a22f8313efe52080a323855ad304e98ad389fb3d74a50b851b122fed670"
+checksum = "5417c6035cde7b4da3a34a091a559685b3a3106fa051a14db49507bf94408970"
 dependencies = [
  "chrono",
 ]
@@ -554,12 +555,40 @@ dependencies = [
  "bitflags",
  "chrono",
  "formualizer-common",
- "formualizer-macros",
+ "formualizer-macros 0.17.1",
  "formualizer-parse",
  "rand 0.9.5",
  "rayon",
  "regex",
  "regex-syntax",
+ "rustc-hash",
+ "smallvec",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "formualizer-eval"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acb75545e839ec6a612469663587af5c3d198fc652caadad8da0e50ea1e544da"
+dependencies = [
+ "arrow-arith",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
+ "arrow-ord",
+ "arrow-schema",
+ "arrow-select",
+ "arrow-string",
+ "bitflags",
+ "chrono",
+ "formualizer-common",
+ "formualizer-macros 0.18.0",
+ "formualizer-parse",
+ "rand 0.9.5",
+ "rayon",
+ "regex",
+ "regex-automata",
  "rustc-hash",
  "smallvec",
  "unicode-normalization",
@@ -576,10 +605,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "formualizer-parse"
-version = "4.4.1"
+name = "formualizer-macros"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c30bce3f9ec05fba60e851a1a5d9f0ae57b9238172ce328231f5849ee813f29"
+checksum = "a61e5abe7dfafa48f3ed3853785722af1243c7aa165a6e20497287e3c2522411"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "formualizer-parse"
+version = "4.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21c123c809a74af63f66bce6278e9634727c89299f275bb6ac339631659dc8c3"
 dependencies = [
  "formualizer-common",
  "smallvec",
@@ -587,15 +626,15 @@ dependencies = [
 
 [[package]]
 name = "formualizer-workbook"
-version = "0.17.1"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dba8c09b2ad1c1974569ec8a6927262713c95321cc6fa1927218a3ab2f26579c"
+checksum = "8032cb71f19171d91ba9ba9e15c635ff4cc6635a5771a01e127ba68ad0a05b72"
 dependencies = [
  "atoi_simd",
  "chrono",
  "fast-float2",
  "formualizer-common",
- "formualizer-eval",
+ "formualizer-eval 0.18.0",
  "formualizer-parse",
  "parking_lot",
  "rustc-hash",
@@ -843,9 +882,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "nix"
@@ -1028,9 +1067,9 @@ checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quick-xml"
-version = "0.42.0"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
 dependencies = [
  "memchr",
 ]
@@ -1670,9 +1709,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.9.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
